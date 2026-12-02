@@ -98,10 +98,12 @@ def through_pigment(views, points, normals):
         outside = _outside_distance(reference)[y, x]
         inside = (1 - smoothstep(0, .03 * max(reference.mask.shape), outside))
         inside *= smoothstep(.65, .94, projection.iou)
-        facing = np.clip(normals @ projection.frame[:, 2], 0, 1)
+        facing = normals @ projection.frame[:, 2]
         colors.append(np.column_stack([map_coordinates(ch, uv[:, ::-1].T, order=1, mode="nearest")
                                        for ch in _filled_color(reference).transpose(2, 0, 1)]))
-        weights.append(inside * (.15 + .85 * facing))
+        # Soft choice of the most facing view: an opposite view must not tint a surface
+        # that another view faces, while side-on surfaces still blend evenly.
+        weights.append(inside * np.exp(6 * facing))
         strengths.append(inside)
     weights, strengths = np.stack(weights).astype(np.float64), np.stack(strengths).astype(np.float64)
     color = np.einsum("vn,vnc->nc", weights, np.stack(colors)) / np.maximum(weights.sum(0), 1e-6)[:, None]
@@ -136,6 +138,16 @@ def _robust_blur(reference, sigma):
     return np.where(hair[:, :, None], broad, lookup[labels]).astype(np.float32)
 
 
+def _edge_strength(field, step, axis):
+    """Squared color difference across `axis`, holding the image border (no wrap-around)."""
+    padding = [(0, 0)] * field.ndim
+    padding[axis] = (step, step)
+    padded = np.pad(field, padding, mode="edge")
+    after = np.take(padded, np.arange(2 * step, padded.shape[axis]), axis=axis)
+    before = np.take(padded, np.arange(0, padded.shape[axis] - 2 * step), axis=axis)
+    return ((after - before) ** 2).sum(2)
+
+
 def _filled_color(reference):
     """Broad pigment regions only, with sharp edges where the reference has color blocks.
 
@@ -144,7 +156,8 @@ def _filled_color(reference):
     majority color, so thin minority strokes (an inner color peeking between strands, single
     streaks) do not spread into a tinted haze. Across a color edge the window narrows: a band
     across the strands (tips, roots) uses a wide-and-short window, a split along them a
-    tall-and-narrow one, so neither edge is washed out nor broken into steps.
+    tall-and-narrow one, so neither edge is washed out nor broken into steps. Shading
+    alone never switches to the narrow windows.
     """
     if getattr(reference, "_filled", None) is None:
         size = max(reference.mask.shape)
@@ -152,14 +165,15 @@ def _filled_color(reference):
         bands = _robust_blur(reference, (.05, .012))
         splits = _robust_blur(reference, (.012, .05))
         step = max(2, int(.012 * size))
-        across_rows = ((np.roll(bands, -step, 0) - np.roll(bands, step, 0)) ** 2).sum(2)
-        across_columns = ((np.roll(splits, -step, 1) - np.roll(splits, step, 1)) ** 2).sum(2)
+        across_rows = _edge_strength(bands, step, 0)
+        across_columns = _edge_strength(splits, step, 1)
         across_rows = cv2.GaussianBlur(across_rows, (0, 0), .035 * size)
         across_columns = cv2.GaussianBlur(across_columns, (0, 0), .035 * size)
-        edge = across_rows + across_columns
-        sharp = edge / (edge + .002)
-        rows = across_rows / np.maximum(edge, 1e-9)
+        rows = across_rows / np.maximum(across_rows + across_columns, 1e-9)
         edged = rows[:, :, None] * bands + (1 - rows)[:, :, None] * splits
+        # Only a real color block departs this far from the broad color; shading stays below.
+        sharp = smoothstep(.04, .10, ((edged - broad) ** 2).sum(2)).astype(np.float32)
+        sharp = cv2.GaussianBlur(sharp, (0, 0), .012 * size)
         reference._filled = (broad * (1 - sharp)[:, :, None] + edged * sharp[:, :, None]).astype(np.float32)
     return reference._filled
 
