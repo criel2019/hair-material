@@ -84,6 +84,13 @@ locks. The outer locks, the crown and the inside of the crown stay the base colo
 base colour above ear level. Skip a layer that lies above ear level (the inside of the
 crown seen from below). Do not colour the whole inside of the hair.
 
+Paint the outer images first and give the layers the same start and shade. On the painted
+front (or back) image, note where the inner colour starts as a share of the hair's height and
+which shade it has (inner colour glimpsed between dark locks is usually muted). Put both in
+each layer's `COLOUR`: "base colour on the upper N % of every piece; below that, SHADE, the same
+muted shade as the glimpses on the outside". A layer that starts the inner colour higher or
+brighter than the outer images shows as a separate block of colour from the side.
+
 ## 4. Paint the images
 
 Edit each base render with an image model that can edit an image and keep its framing. With
@@ -147,7 +154,9 @@ colour on the wrong strands.
 Also look at each image: it must follow the design, have no face or text, and keep the
 background transparent. Check where each colour lies, not only that it appears: an outer
 lock painted in the inner colour, or an inner colour filling most of the lower hair, is a
-failed image even at a high IoU. Repaint it with the placement spelled out. A layer image belongs to the analysis it was painted over; after
+failed image even at a high IoU. Repaint it with the placement spelled out. Put each layer
+image beside the outer image of the same view: the inner colour must start at the same height
+and have the same shade on both. A layer image belongs to the analysis it was painted over; after
 running `analyze_hair` again, check it against the new layer file and repaint when it fails.
 
 ## 6. Bake and decorate
@@ -174,6 +183,9 @@ and below with back faces culled, as a game shows it, and look at where each col
 passing IoU does not show that. Fix what a new image can fix before reporting: an outer colour in the wrong place (repaint or add that view) or a missing
 layer colour (add the layer image). A layer colour showing on the outside of the hair is not
 fixed by another image: compare `hidden_*.png` with the render and name it in the report.
+Thin glimpses of a colour between outer locks (a few pixels wide in the outer image, near the
+lock tips) do not survive the clean bake when they fall on outer faces rather than layer faces;
+another image does not fix them either, so name them in the report.
 
 ## Thresholds
 
