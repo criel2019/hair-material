@@ -4,13 +4,13 @@
 
 ## 실행
 
-기존 Python 환경에 `numpy`, `scipy`, `opencv-python`, `Pillow`, `numba`, `xatlas`가 필요하다.
+`pip install -r requirements.txt`로 `numpy`, `scipy`, `opencv-python`, `Pillow`, `numba`, `xatlas`를 설치한다.
 
 ```powershell
-python -m tools.hair_material.bake_hair "base hair.glb" "whole hairstyle.png" --output "finished-hair" --authoring
+python -m hair_material.bake_hair "base hair.glb" "whole hairstyle.png" --output "finished-hair" --authoring
 ```
 
-- 저장소 루트에서 실행한다. 기본 메시는 glTF Y-up 기준의 불투명 정적 GLB다. 씬에 머리 외 메시가 들어 있으면 `--node "Hair Front" --node "Hair Back"`처럼 필요한 노드의 정확한 이름을 지정한다. 스킨·모프가 걸린 메시 및 압축·투명 입력은 이 버전의 지원 범위 밖이다. 이미 캐릭터에 맞춘 메시도 정적 헤어 파츠로 입력할 수 있다.
+- 이 저장소 루트에서 실행한다. 기본 메시는 glTF Y-up 기준의 불투명 정적 GLB다. 씬에 머리 외 메시가 들어 있으면 `--node "Hair Front" --node "Hair Back"`처럼 필요한 노드의 정확한 이름을 지정한다. 스킨·모프가 걸린 메시 및 압축·투명 입력은 이 버전의 지원 범위 밖이다. 이미 캐릭터에 맞춘 메시도 정적 헤어 파츠로 입력할 수 있다.
 - **전체 이미지**는 메시에 맞는 각도의 헤어 디자인이다. 정수리, 앞머리, 옆머리, 끝단을 모두 포함한다. 얼굴을 제외한 헤어와 장식이 투명 또는 균일한 단색 배경에 있어야 한다. GPT 이미지 제작 시 무채색 기본 메시의 정면 렌더를 주고, 형상은 유지하면서 원하는 색 배치와 결을 그리도록 요청할 수 있다. 기본 시점은 glTF +Z다. 다른 방향의 정투영 이미지에는 `--reference-view X Y Z`를 쓴다. `--crop LEFT TOP RIGHT BOTTOM`은 불필요한 여백을 자른다.
 - **결 텍스처**는 해당 디자인의 가닥만 길이 방향으로 펴 놓은 카드다. 도구는 전체 이미지의 방향성 있는 결을 길이와 굵기가 다른 획으로 묶고 뿌리와 끝을 가늘게 만들어 큰 카드에 배치하며, `--grain-card`로 이 카드를 교체할 수 있다. 자동 전사는 보이는 표면과 이미지의 겹침 경계를 맞춘 위치에서 바탕색과 세부 획을 함께 읽는다. 보이는 가닥 사이에 깊이와 색 경계가 겹치는 곳에서는 바탕색이 옆 가닥으로 번지는 양을 줄인다. 색이 진한 영역이 한 가닥과 작은 위치 이동으로 맞으면 원래 가닥에 색과 명암을 돌려놓고 그 주변에 잘못 찍힌 결을 카드로 보완한다. 메시 다발과 방향이 맞는 획을 동일 표면을 따라 이어 읽어서 카드의 결에 섞는다. 가려지거나 정렬이 불확실한 표면에는 카드에서 얻은 결을 사용한다. 카드 결만 사용하려면 `--reference-detail off`를 추가한다. 카드만 입력하는 예전 방식은 `--reference-kind card`를 쓴다.
 - `--grain`은 결의 대비, `--gradient`는 뿌리와 끝 색 차이, `--density`는 결의 빈도, `--size`는 출력 텍스처의 해상도를 조절한다. `--root X Y Z`로 기본 정수리 추정을 바꿀 수 있다. 옵션과 측정값은 `hair_bake.json`에 저장된다.
@@ -47,7 +47,7 @@ GLB는 일반 glTF 머티리얼과 `KHR_materials_anisotropy`를 포함한다. G
 ## 꽃, 리본, 머리핀
 
 ```powershell
-python -m tools.hair_material.decorate_hair "finished-hair/hair.glb" "accessory_rules.json" --output "finished-with-accessories"
+python -m hair_material.decorate_hair "finished-hair/hair.glb" "accessory_rules.json" --output "finished-with-accessories"
 ```
 
 각 장식 규칙에 원본 메시의 연결 성분 번호 `components`, 이름 `name`, 0–255의 RGB `color`, 0–1의 `roughness`와 `metalness`를 지정한다. 연결 성분 번호는 0부터 시작하는 `split_parts` 순서다. 머리와 붙어 있는 장식은 `min`, `max`로 정규화 XYZ의 삼각형 중심 범위를 제한할 수 있다. 이 단계는 기존 GLB의 정점, UV와 머리 텍셀을 재사용한다. 장식에 맞는 표면 반사는 같은 프리미티브의 재질 텍스처로 저장한다. Godot에서는 결과 폴더에 들어 있는 셰이더와 스크립트를 적용한다.
@@ -115,7 +115,7 @@ python -m tools.hair_material.decorate_hair "finished-hair/hair.glb" "accessory_
 ## 가닥 접합부 마감
 
 ```powershell
-python -m tools.hair_material.finish_surfaces baked/hair.glb finish_rules.json --output finished
+python -m hair_material.finish_surfaces baked/hair.glb finish_rules.json --output finished
 ```
 
 베이크된 불투명 GLB에서 `cap_anchor`와 `lock_anchor`에 가장 가까운 면이 속한 메시 파츠를 찾는다.
