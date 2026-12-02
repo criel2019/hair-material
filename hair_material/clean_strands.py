@@ -60,8 +60,7 @@ def sample_pigment(projection, reference, points, normals, overlap_weight=None):
     kernel = np.ones((7, 7), np.uint8)
     depth_range = (cv2.dilate(depth, kernel) - cv2.erode(depth, kernel))[y, x]
     boundary = smoothstep(.012 * depth_span, .06 * depth_span, depth_range)
-    limit = max(.015 * depth_span, 2.6 / max(projection.scale.min(), 1e-6))
-    visibility = (1 - smoothstep(.1 * limit, limit, residual)) * smoothstep(.07, .40, facing)
+    visibility = _first_hit(projection, residual) * smoothstep(.07, .40, facing)
     # Tight agreement matters for pigment because a color transition is wider than a strand.
     fit = smoothstep(.65, .94, projection.iou)
     strength = .89 * fit * visibility * (1 - .65 * boundary) * smoothstep(3, 15, distance)
@@ -85,16 +84,23 @@ def combine_views(samples):
     return color.astype(np.float32), strength.astype(np.float32)
 
 
+def _first_hit(projection, residual):
+    """How surely a point is the nearest surface along its view ray, either side facing."""
+    limit = max(.015 * max(projection.span[2], .001), 2.6 / max(projection.scale.min(), 1e-6))
+    return 1 - smoothstep(.1 * limit, limit, residual)
+
+
 def through_pigment(views, points, normals):
     """Project every reference straight through the hair, ignoring occlusion.
 
     Surfaces that no reference shows directly (the back, inner layers, undersides) take the
     color at the same image position, the way a painter projects a front view through to the
-    back. Views facing the surface are preferred; strength only depends on the silhouette.
+    back. A view that sees the surface first wins, then views facing it; strength only
+    depends on the silhouette.
     """
     weights, colors, strengths = [], [], []
     for projection, reference in views:
-        uv, x, y, _ = projection.coordinates(points)
+        uv, x, y, residual = projection.coordinates(points)
         outside = _outside_distance(reference)[y, x]
         inside = (1 - smoothstep(0, .03 * max(reference.mask.shape), outside))
         inside *= smoothstep(.65, .94, projection.iou)
@@ -102,8 +108,10 @@ def through_pigment(views, points, normals):
         colors.append(np.column_stack([map_coordinates(ch, uv[:, ::-1].T, order=1, mode="nearest")
                                        for ch in _filled_color(reference).transpose(2, 0, 1)]))
         # Soft choice of the most facing view: an opposite view must not tint a surface
-        # that another view faces, while side-on surfaces still blend evenly.
-        weights.append(inside * np.exp(6 * facing))
+        # that another view faces, while side-on surfaces still blend evenly. A view that
+        # hits the surface first outranks the rest even from behind, because double-sided
+        # cards show their back face there and must read as that view's picture.
+        weights.append(inside * np.exp(6 * (facing + 2 * _first_hit(projection, residual))))
         strengths.append(inside)
     weights, strengths = np.stack(weights).astype(np.float64), np.stack(strengths).astype(np.float64)
     color = np.einsum("vn,vnc->nc", weights, np.stack(colors)) / np.maximum(weights.sum(0), 1e-6)[:, None]
