@@ -132,7 +132,8 @@ def decorate(source, rules_path, destination):
     pbr["metallicFactor"] = 1.0
     pbr["roughnessFactor"] = 1.0
     material = doc["materials"][primitive["material"]]
-    material["name"] = "Hair - Baked Grain and Accessories"
+    name = "Hair - Clean Strand Bake" if material.get("name") == "Hair - Clean Strand Bake" else "Hair - Baked Grain"
+    material["name"] = f"{name} and Accessories"
     if "KHR_materials_anisotropy" in material.get("extensions", {}):
         del material["extensions"]["KHR_materials_anisotropy"]
         doc["extensionsUsed"].remove("KHR_materials_anisotropy")

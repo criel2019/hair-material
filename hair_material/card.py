@@ -7,10 +7,12 @@ import cv2
 import numpy as np
 from numba import njit
 from PIL import Image, ImageOps
-from scipy.sparse import coo_matrix
+from scipy.sparse import coo_matrix, vstack
 from scipy.sparse.linalg import lsmr
 
 from .glb import unit
+
+LUMA = np.array([.2126, .7152, .0722], np.float32)
 
 
 @dataclass
@@ -40,13 +42,10 @@ class HairCard:
             raise ValueError("The card needs at least 16 pixels along each axis.")
         gradient = np.median(image, axis=1).astype(np.float32)
         gradient = cv2.GaussianBlur(gradient[:, None, :], (1, 0), image.shape[0] / 25)[:, 0]
-        low = cv2.GaussianBlur(image, (0, 0), max(1.5, image.shape[1] / 125), 1.2)
-        # Keep lengthwise strokes while rejecting short, isolated marks in the card.
-        detail = cv2.GaussianBlur(image - low, (1, 0), max(1, image.shape[0] / 116))
-        return cls(image, gradient, detail)
+        return cls(image, gradient, stroke_detail(image))
 
     def paint(self, u, v, grain, gradient, density, sheen_mask=False,
-              footprint=None, projected=None, color_v=None):
+              footprint=None, projected=None, color_v=None, reference_detail=None):
         """u/v are the across- and along-strand coordinates of the large card."""
         v = np.clip(v, 0, 1).astype(np.float32)
         # Mirrored wrapping lets broad hairstyles cross the card with continuous color.
@@ -84,13 +83,28 @@ class HairCard:
                     use = weight > 0
                     if use.any():
                         detail[use] += sample_strip(filtered, uu[use], vv[use]) * weight[use, None]
-            colors[start:end] += grain * np.clip(detail, -.065, .065)
+            strokes = np.clip(detail, -.065, .065)
+            if reference_detail is not None:
+                relief, weight = (channel[start:end, None] for channel in reference_detail)
+                # Keep the card quieter on dark pigments and where it repeats.
+                amplitude = .014 + .078 * np.clip(colors[start:end] @ LUMA, 0, 1)[:, None]
+                strokes = np.clip(strokes * .60, -amplitude, amplitude)
+                strokes += weight * (np.clip(relief * 1.45, -amplitude, amplitude) - strokes)
+                detail = strokes
+            colors[start:end] += grain * strokes
             if sheen is not None:
-                luminance = detail @ np.array([.2126, .7152, .0722], np.float32)
+                luminance = detail @ LUMA
                 sheen[start:end] = np.clip(.31 + 9 * grain * luminance, .10, .90)
         if sheen is not None:
             colors = np.column_stack([colors, sheen])
         return np.rint(np.clip(colors, 0, 1) * 255).astype(np.uint8)
+
+
+def stroke_detail(image):
+    height, width = image.shape[:2]
+    low = cv2.GaussianBlur(image, (0, 0), max(1.5, width / 125), 1.2)
+    # Keep lengthwise strokes while rejecting short, isolated marks in the card.
+    return cv2.GaussianBlur(image - low, (1, 0), max(1, height / 116))
 
 
 def sample_strip(image, u, v):
@@ -146,13 +160,38 @@ def curvature_flow(points, normals, prior, graph):
     return field
 
 
-def align_card_charts(positions, normals, field, faces, old_u, source_vertices, density=1.):
+def _card_gradient_continuity(positions, faces, edges, edge_ids, edge_counts):
+    """Measure changes in card slope across chart edges shared by two faces."""
+    opposites = faces[:, (2, 0, 1)].ravel()[np.argsort(edge_ids, kind="stable")]
+    internal = edge_counts == 2
+    starts = (np.cumsum(edge_counts) - edge_counts)[internal]
+    a, b = edges[internal].T
+    c, d = opposites[starts], opposites[starts + 1]
+    edge = positions[b] - positions[a]
+    length_squared = np.maximum(np.sum(edge**2, axis=1), 1e-10)
+    ac, ad = positions[c] - positions[a], positions[d] - positions[a]
+    tc = np.sum(ac * edge, axis=1) / length_squared
+    td = np.sum(ad * edge, axis=1) / length_squared
+    hc = np.linalg.norm(ac - tc[:, None] * edge, axis=1)
+    hd = np.linalg.norm(ad - td[:, None] * edge, axis=1)
+    # A harmonic mean bounds the influence of thin triangles on their neighbors.
+    height = 2 * hc * hd / np.maximum(hc + hd, 1e-7)
+    wc, wd = height / np.maximum(hc, 1e-7), height / np.maximum(hd, 1e-7)
+    weights = .7 * np.column_stack([-(wc * (1 - tc) + wd * (1 - td)),
+                                    -(wc * tc + wd * td), wc, wd])
+    return coo_matrix((weights.ravel(), (np.repeat(np.arange(len(a)), 4),
+                                         np.column_stack([a, b, c, d]).ravel())),
+                      shape=(len(a), len(positions))).tocsr()
+
+
+def align_card_charts(positions, normals, field, faces, old_u, source_vertices, density=1., *, smooth_flow=False):
     """Fit the across-strand coordinate on the actual cut UV charts.
 
     The global coordinate anchors chart phase. Within each chart, the edge
     differences follow the local strand field, including around curved locks.
     """
-    edges = np.unique(np.sort(np.stack([faces.ravel(), faces[:, (1, 2, 0)].ravel()], axis=1), axis=1), axis=0)
+    face_edges = np.sort(np.stack([faces.ravel(), faces[:, (1, 2, 0)].ravel()], axis=1), axis=1)
+    edges, edge_ids, edge_counts = np.unique(face_edges, axis=0, return_inverse=True, return_counts=True)
     a, b = edges[edges[:, 0] != edges[:, 1]].T
     delta = (positions[b] - positions[a]) / np.ptp(positions[:, 1])
     field = project(field, normals)
@@ -169,7 +208,13 @@ def align_card_charts(positions, normals, field, faces, old_u, source_vertices, 
     ).tocsr()
     # Solve displacements so an already well-aligned chart keeps its starting phase.
     residual = np.r_[target - (old_u[b] - old_u[a]), np.zeros(len(old_u))]
-    return (old_u + lsmr(system, residual, atol=1e-6, btol=1e-6, maxiter=130)[0]).astype(np.float32)
+    iterations = 130
+    if smooth_flow:
+        continuity = _card_gradient_continuity(positions, faces, edges, edge_ids, edge_counts)
+        system = vstack([system, continuity], format="csr")
+        residual = np.r_[residual, -(continuity @ old_u)]
+        iterations = 220
+    return (old_u + lsmr(system, residual, atol=1e-6, btol=1e-6, maxiter=iterations)[0]).astype(np.float32)
 
 
 def direction_agreement(positions, field, faces, coordinate):
@@ -236,13 +281,24 @@ def rasterize(uv_triangles, card_triangles, size):
 
 
 def bake(card, points, coverage, footprint, grain, gradient, density, projected=None,
-         crown=None, locks=None, lock_detail="authored"):
+         crown=None, locks=None, lock_detail="authored", reference_detail=None, *, generated_strands=False,
+         clump_tone=None):
     inside = coverage != 0
     if not inside.any():
         raise ValueError("No hair triangles cover atlas texels at this resolution.")
     uv = points[inside]
-    color = card.paint(uv[:, 0], uv[:, 1], grain, gradient, density, sheen_mask=True,
-                       footprint=footprint[inside], projected=projected, color_v=uv[:, 2])
+    if generated_strands:
+        from . import clean_strands
+
+        color = clean_strands.paint(card, uv, footprint[inside], grain, gradient, density, projected,
+                                    clump_tone[inside] if clump_tone is not None else None)
+    else:
+        color = card.paint(uv[:, 0], uv[:, 1], grain, gradient, density, sheen_mask=True,
+                           footprint=footprint[inside], projected=projected, color_v=uv[:, 2],
+                           reference_detail=reference_detail)
+    if reference_detail is not None:
+        _, weight = reference_detail
+        color[:, 3] = np.rint(color[:, 3] * (.58 - .46 * weight))
     if crown is not None:
         selected = uv[:, 9] > .5
         local = None if projected is None else tuple(channel[selected] for channel in projected)

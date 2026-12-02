@@ -6,8 +6,14 @@ import cv2
 from numba import njit
 import numpy as np
 from PIL import Image, ImageOps
+from scipy.ndimage import gaussian_filter1d, map_coordinates
+from scipy.signal import find_peaks
+from scipy.spatial import cKDTree
+
+from .card import LUMA, stroke_detail
 
 from .glb import unit
+from .reference_color import displaced_pigment
 
 
 @dataclass
@@ -90,9 +96,10 @@ class HairstyleReference:
         profile = np.concatenate([strip * np.hanning(len(strip)) for strip in strips])
         profile -= np.median(profile)
         palette = self.gradient[np.linspace(0, len(self.gradient)-1, 768).round().astype(int)]
-        return np.clip(palette[:, None] + profile[None, :, None] * 1.4, 0, 1).astype(np.float32)
+        card = np.clip(palette[:, None] + profile[None, :, None] * 1.4, 0, 1).astype(np.float32)
+        return taper_card(card)
 
-    def projection(self, positions, faces, view):
+    def projection(self, positions, faces, view, face_owners=None):
         forward = unit(np.asarray(view, np.float32))
         side = unit(np.cross([0, 1, 0], forward))
         if np.linalg.norm(side) < .5:
@@ -107,10 +114,14 @@ class HairstyleReference:
         bounds = np.array([np.ptp(xx), np.ptp(yy)], np.float32)
         scale = bounds / span[:2]
         projected = (coords[:, :2] - low[:2]) * scale + margin
-        depth = raster_depth(projected[faces], coords[:, 2][faces], *self.mask.shape)
+        owner_ids = np.empty(0, np.int32) if face_owners is None else face_owners
+        depth, owners = raster_visible_surface(projected[faces], coords[:, 2][faces],
+                                              *self.mask.shape, owner_ids)
+        if face_owners is None:
+            owners = None
         rendered = np.isfinite(depth)
         silhouette_iou = np.count_nonzero(rendered & self.mask) / np.count_nonzero(rendered | self.mask)
-        return Projection(frame, low, span, scale, margin, depth, float(silhouette_iou))
+        return Projection(frame, low, span, scale, margin, depth, float(silhouette_iou), owners)
 
 
 @dataclass
@@ -122,26 +133,94 @@ class Projection:
     margin: np.ndarray
     depth: np.ndarray
     iou: float
+    owners: np.ndarray | None = None
 
     def sample(self, reference, points, normals):
         x, y, weight = self.visible_coordinates(reference, points, normals)
         return reference.color[y, x], weight * .76
 
     def visible_coordinates(self, reference, points, normals):
-        coords = points @ self.frame
-        xy = np.rint((coords[:, :2] - self.low[:2]) * self.scale + self.margin).astype(np.int32)
-        x, y = xy.T
-        x = np.clip(x, 0, self.depth.shape[1] - 1)
-        y = np.clip(y, 0, self.depth.shape[0] - 1)
-        facing = normals @ self.frame[:, 2]
+        _, x, y, residual = self.coordinates(points)
         distance = cv2.distanceTransform(reference.mask, cv2.DIST_L2, 5)[y, x]
-        occlusion = self.depth[y, x] - coords[:, 2]
+        facing = normals @ self.frame[:, 2]
+        return x, y, self.color_visibility(distance, residual, facing)
+
+    def coordinates(self, points):
+        coords = points @ self.frame
+        uv = (coords[:, :2] - self.low[:2]) * self.scale + self.margin
+        x, y = np.rint(uv).astype(np.int32).T
+        height, width = self.depth.shape
+        x = np.clip(x, 0, width - 1)
+        y = np.clip(y, 0, height - 1)
+        return uv, x, y, self.depth[y, x] - coords[:, 2]
+
+    def color_visibility(self, distance, occlusion, facing):
         depth_tolerance = max(self.span[2] * .025, 2 / max(self.scale.min(), 1e-8))
         mask = np.clip((distance - 1) / 6, 0, 1)
         visible = np.isfinite(occlusion) * np.clip(1 - occlusion / depth_tolerance, 0, 1)
         facing = np.clip((facing - .10) / .65, 0, 1)
         match = np.clip((self.iou - .35) / .43, 0, 1)
-        return x, y, (mask * visible * facing * match).astype(np.float32)
+        return (mask * visible * facing * match).astype(np.float32)
+
+    @property
+    def allows_detail(self):
+        return self.iou > .54
+
+    def sample_registered(self, reference, points, normals, flow):
+        """Sample pigment and strand detail at the same point in the concept."""
+        uv, x, y, residual = self.coordinates(points)
+        facing_cosine = normals @ self.frame[:, 2]
+        tolerance = max(.006 * self.span[2], 2 / self.scale.min())
+        visible = np.where(np.isfinite(residual), np.clip(1 - residual / tolerance, 0, 1), 0)
+        facing = np.clip((facing_cosine - .10) / .50, 0, 1)
+        agreement = np.clip((self.iou - .54) / .29, 0, 1)
+        weight = visible * facing * agreement
+
+        offsets, edge_confidence = register_layers(reference, self.depth, self.span[2])
+        yyxx = (uv + offsets[y, x])[:, ::-1].T
+        distance = cv2.distanceTransform(reference.mask, cv2.DIST_L2, 5)
+        interior = map_coordinates(distance, yyxx, order=1, mode="constant")
+        pigment_weight = self.color_visibility(distance[y, x], residual, facing_cosine)
+        pigment = np.column_stack([map_coordinates(channel, yyxx, order=1, mode="nearest")
+                                  for channel in reference.color.transpose(2, 0, 1)])
+        threshold = max(.012 * self.span[2], 2.4 / self.scale.min())
+        pigment += boundary_pigment_correction(reference, self.depth, threshold, offsets, uv)
+        pigment = np.clip(pigment, 0, 1)
+        pigment_weight *= np.clip(interior / 4, 0, 1) * edge_confidence[y, x] * .76
+        weight *= np.clip((interior - 1.5) / 6, 0, 1) * edge_confidence[y, x]
+        detail, angle, coherence, _ = directional_detail(reference.rgb)
+        # The structure tensor returns the across-strand gradient. Its doubled
+        # angle stays continuous across the unsigned direction's wraparound.
+        axis = unit((flow @ self.frame[:, :2]) * self.scale)
+        xx, yy = axis.T
+        cos = map_coordinates(np.cos(2 * angle) * coherence, yyxx, order=1, mode="nearest")
+        sin = map_coordinates(np.sin(2 * angle) * coherence, yyxx, order=1, mode="nearest")
+        match = -cos * (xx * xx - yy * yy) - sin * (2 * xx * yy)
+        weight *= np.clip((match - .08) / .48, 0, 1)
+        # Keep some of the painted clump shading between the fine strokes and
+        # the already projected base. Filter along the strand to reject specks.
+        mid = cv2.cvtColor(reference.rgb - reference.color, cv2.COLOR_RGB2GRAY) - detail
+        paint = detail + .55 * mid
+        active = (weight > 0) & (np.linalg.norm(axis, axis=1) > .5)
+        relief = np.zeros(len(weight), np.float32)
+        relief[active] = integrate_relief(
+            paint, distance, self.depth, offsets, uv[active], axis[active],
+            normals[active] @ self.frame, self.scale, threshold)
+        repair = displaced_pigment(self, reference, offsets)
+        if repair is not None:
+            correction, replacement, restored = repair
+            receives_pigment = pigment_weight > 0
+            blend = correction[y, x] * receives_pigment
+            pigment += blend[:, None] * (replacement[y, x] - pigment)
+            weight *= 1 - blend
+            if restored is not None:
+                strength, colors = restored
+                limit = max(.004 * self.span[2], .65 / self.scale.min())
+                use = strength[y, x] * (np.abs(residual) <= limit) * receives_pigment
+                pigment += use[:, None] * (colors[y, x] - pigment)
+                # The card supplies grain where the displaced projection was replaced.
+                weight *= 1 - use
+        return (pigment, pigment_weight), (relief, weight.astype(np.float32))
 
     def guide_flow(self, reference, points, normals, field, strength):
         x, y, visibility = self.visible_coordinates(reference, points, normals)
@@ -159,6 +238,78 @@ class Projection:
         return unit(field + weight[:, None] * (lifted - field)).astype(np.float32), weight
 
 
+def smoothstep(start, stop, u):
+    t = np.clip((u - start) / (stop - start), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def taper_card(original):
+    """Group source strokes into tapered bands without lowering overall grain."""
+    rows, cols = original.shape[:2]
+    palette = np.median(original, axis=1)
+    profile = np.median((original - palette[:, None, :]) @ LUMA, axis=0)
+    raw_signal = gaussian_filter1d(profile, 1.1) - gaussian_filter1d(profile, 14)
+    grouped = gaussian_filter1d(raw_signal, 4.2)
+    energy = gaussian_filter1d(np.abs(raw_signal), 9.0)
+    parents, _ = find_peaks(energy, distance=max(15, int(cols / 17)))
+    parents = parents[(parents > 13) & (parents < cols - 13)]
+    parents = sorted(parents, key=lambda center: energy[center], reverse=True)[:max(4, round(cols / 66))]
+    if not parents:
+        return original
+
+    rng = np.random.default_rng(41597)
+    u = np.arange(cols, dtype=np.float32)[None, :]
+    v = np.linspace(0, 1, rows, dtype=np.float32)[:, None]
+    signal = np.zeros((rows, cols), np.float32)
+    for center in sorted(parents):
+        width = float(rng.uniform(5, 10.5))
+        # Beyond nine broad Gaussian sigmas, the change is below float
+        # precision at the card's pigment level. Evaluate the occupied strip.
+        margin = round(9 * 1.85 * width + 4)
+        strip = slice(max(0, center - margin), min(cols, center + margin + 1))
+        local_u = u[:, strip]
+        start = float(rng.uniform(-.12, .40))
+        end = float(min(1.19, start + rng.uniform(.42, 1.10)))
+        entry = smoothstep(start, start + .15, v)
+        exit = 1 - smoothstep(end - .18, end, v)
+        taper = entry * exit
+        drift = rng.uniform(-3.3, 3.3) * (v - .50) + rng.uniform(-3.0, 3.0) * (v - .50) ** 2
+        centerline = center + drift
+        sign = 1 if grouped[center] >= 0 else -1
+        strength = sign * energy[center]
+        spread = width * (.29 + .71 * np.sqrt(taper))
+        lateral = (local_u - centerline) / spread
+        outer = np.exp(-.5 * (lateral / 1.85) ** 2)
+        signal[:, strip] += 1.25 * strength * taper * (np.exp(-.5 * lateral**2) - .40 * outer)
+
+        span = int(np.ceil(1.45 * width))
+        near = np.arange(max(2, center - span), min(cols - 2, center + span + 1))
+        edges, _ = find_peaks(np.abs(raw_signal[near]), distance=3)
+        edges = near[edges]
+        edges = sorted(edges, key=lambda offset: abs(raw_signal[offset]), reverse=True)[:2]
+        for accent in edges:
+            child_start = start + rng.uniform(.05, .22) * (end - start)
+            child_end = end - rng.uniform(.12, .39) * (end - start)
+            fade = smoothstep(child_start, child_start + .09, v) * (1 - smoothstep(child_end - .10, child_end, v))
+            child_width = rng.uniform(.95, 2.25) * (.38 + .62 * np.sqrt(fade))
+            child_center = centerline + (accent - center) * (.72 + .28 * taper)
+            q = (local_u - child_center) / child_width
+            accent_sign = np.sign(raw_signal[accent])
+            signal[:, strip] += accent_sign * energy[center] * .57 * fade * np.exp(-.5 * q**2)
+
+    signal -= np.median(signal, axis=1, keepdims=True)
+    original_rms = float(np.sqrt(np.mean(stroke_detail(original @ LUMA)**2)))
+    scale = 1.0
+    for _ in range(4):
+        color = np.clip(palette[:, None, :] + signal[..., None] * scale, 0, 1).astype(np.float32)
+        current = float(np.sqrt(np.mean(stroke_detail(color @ LUMA)**2)))
+        if abs(current - original_rms) <= .015 * original_rms:
+            return color
+        scale *= original_rms / max(current, 1e-7)
+    result = np.clip(palette[:, None, :] + signal[..., None] * scale, 0, 1).astype(np.float32)
+    return result
+
+
 def directional_detail(rgb):
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     detail = gray - cv2.GaussianBlur(gray, (0, 0), 4)
@@ -170,9 +321,201 @@ def directional_detail(rgb):
     return detail, angle, coherence, np.sqrt(xx + yy)
 
 
+def integrate_relief(paint, interior, depth, offsets, uv, axis, normals, scale, threshold):
+    """Smooth real strokes along their projected direction up to the first cut."""
+    height, width = depth.shape
+    step = 3.0 * min(1.25, min(height, width) / 700)
+    drift = axis * step
+    depth_slope = -normals[:, :2] / (scale * np.maximum(normals[:, 2:], .1))
+    substeps = int(np.ceil(step))
+    bounds = np.array((width - 1, height - 1))
+    pixels = np.rint(uv).astype(np.int32).clip(0, bounds)
+    x, y = pixels.T
+    origin = depth[y, x]
+    color_uv = (uv + offsets[y, x])[:, ::-1].T
+    total = map_coordinates(paint, color_uv, order=1, mode="nearest")
+    sum_weights = np.ones(len(uv), np.float32)
+    for direction in (-1, 1):
+        open_path = np.isfinite(origin)
+        previous = np.where(open_path, origin, 0)
+        previous_pixels = pixels
+        for sample in range(1, 4 * substeps + 1):
+            position = sample / substeps
+            coords = uv + (direction * position) * drift
+            integer = np.rint(coords).astype(np.int32).clip(0, bounds)
+            x, y = integer.T
+            current = depth[y, x]
+            finite = np.isfinite(current)
+            current = np.where(finite, current, previous)
+            expected = np.sum((integer - previous_pixels) * depth_slope, axis=1)
+            open_path &= finite & (np.abs(current - previous - expected) < threshold)
+            previous, previous_pixels = current, integer
+            if sample % substeps:
+                continue
+            sample_xy = (coords + offsets[y, x])[:, ::-1].T
+            inside = map_coordinates(interior, sample_xy, order=1, mode="constant")
+            open_path &= inside > 1
+            kernel = np.exp(-position * position / 8) * open_path * np.clip((inside - 1) / 2, 0, 1)
+            total += map_coordinates(paint, sample_xy, order=1, mode="nearest") * kernel
+            sum_weights += kernel
+    return total / sum_weights
+
+def raster_gradient(image):
+    return np.stack([cv2.Sobel(image, cv2.CV_32F, 1, 0, scale=.125),
+                     cv2.Sobel(image, cv2.CV_32F, 0, 1, scale=.125)], axis=-1)
+
+
+def register_layers(reference, depth, depth_span):
+    """Align nearby depth and paint boundaries with a bounded smooth displacement."""
+    mask = np.isfinite(depth)
+    shape = depth.shape
+    offsets = np.zeros((*shape, 2), np.float32)
+    confidence = np.ones(shape, np.float32)
+    kernel = np.ones((7, 7), np.uint8)
+    shared_interior = cv2.erode((mask & (reference.mask != 0)).astype(np.uint8), kernel) != 0
+    if not shared_interior.any():
+        return offsets, confidence
+    z = cv2.GaussianBlur(np.where(mask, depth, 0).astype(np.float32), (0, 0), .9)
+    g = raster_gradient(z)
+    geometry_strength = np.linalg.norm(g, axis=2)
+    geometry_edges = shared_interior & (geometry_strength > .009 * depth_span)
+    # The coarse paint gradient ignores narrow strand strokes as matching targets.
+    gray = cv2.cvtColor(reference.rgb, cv2.COLOR_RGB2GRAY)
+    paint = raster_gradient(cv2.GaussianBlur(gray, (0, 0), 2.0))
+    paint_strength = np.linalg.norm(paint, axis=2)
+    cutoff = max(.003, np.percentile(paint_strength[shared_interior], 80))
+    direction = unit(paint)
+    yy, xx = np.indices(shape, dtype=np.float32)
+    along = map_coordinates(paint_strength, [yy + direction[..., 1], xx + direction[..., 0]], order=1)
+    across = map_coordinates(paint_strength, [yy - direction[..., 1], xx - direction[..., 0]], order=1)
+    paint_edges = shared_interior & (paint_strength >= np.maximum(along, across)) & (paint_strength >= cutoff)
+    near_edge = cv2.GaussianBlur(geometry_edges.astype(np.float32), (0, 0), 3.0)
+    penalty = .73 * np.clip(near_edge * 4, 0, 1)
+    confidence -= penalty
+    if not geometry_edges.any() or not paint_edges.any():
+        return offsets, confidence
+    grid = np.zeros(shape, bool)
+    grid[::3, ::3] = True
+    mesh_points = np.column_stack(np.nonzero(geometry_edges & grid))
+    paint_points = np.column_stack(np.nonzero(paint_edges))
+    if not len(mesh_points):
+        return offsets, confidence
+
+    radius = np.clip(.022 * min(shape), 4, 22)
+    tree = cKDTree(paint_points)
+    # Use the nearest oriented edge, limiting disagreements to a small fraction of projection size.
+    distance, idx = tree.query(mesh_points, k=12, distance_upper_bound=radius)
+    targets = paint_points[np.minimum(idx, len(paint_points) - 1)]
+    source_direction = unit(g[tuple(mesh_points.T)])
+    dest_direction = unit(paint[targets[..., 0], targets[..., 1]])
+    agreement = np.abs(np.sum(source_direction[:, None] * dest_direction, axis=-1))
+    cost = distance / radius + 1.25 * (1 - agreement)
+    cost[agreement < .84] = np.inf
+    best = np.argmin(cost, axis=1)
+    select = np.arange(len(mesh_points))
+    good = cost[select, best] < 1.0
+    if not good.any():
+        return offsets, confidence
+    weights = np.zeros(shape, np.float32)
+    gy, gx = mesh_points[good].T
+    shift = targets[select[good], best[good]] - mesh_points[good]
+    weight = 1 - cost[select[good], best[good]]
+    weights[gy, gx] = weight
+    offsets[gy, gx] = shift[:, ::-1] * weight[:, None]
+    sigma = max(3, radius * .8)
+    density = cv2.GaussianBlur(weights, (0, 0), sigma)
+    offsets = cv2.GaussianBlur(offsets, (0, 0), sigma)
+    offsets /= np.maximum(density[..., None], .0025)
+    # Keep strong geometry edges that could not be registered from receiving a
+    # second, painted edge when the reference and the mesh overlap poorly.
+    confidence += penalty * np.clip(density / .014, 0, 1)
+    return offsets, confidence
+
+
+def boundary_pigment_correction(reference, depth, threshold, offsets, coordinates):
+    """Restore each visible layer's pigment within corroborated mesh and paint edges."""
+    y, x = np.indices(depth.shape, dtype=np.float32)
+    x += offsets[..., 0]
+    y += offsets[..., 1]
+    pigment = cv2.remap(reference.rgb, x, y, cv2.INTER_LINEAR)
+    mask = cv2.remap(reference.mask.astype(np.float32), x, y, cv2.INTER_LINEAR)
+    valid = np.isfinite(depth) & (mask > .99)
+    surface_depth = np.where(valid, depth, 0).astype(np.float32)
+    smooth_pigment = cv2.GaussianBlur(pigment, (0, 0), 2)
+    support = np.zeros_like(surface_depth)
+    barriers = []
+    for axis in (0, 1):
+        leading, trailing = (slice(None, -1), slice(1, None))
+        start, end = ((leading, slice(None)), (trailing, slice(None))) if axis == 0 else (
+            (slice(None), leading), (slice(None), trailing))
+        jump = np.abs(surface_depth[start] - surface_depth[end]) > threshold
+        barriers.append(np.pad(jump, ((0, 1), (0, 0)) if axis == 0 else ((0, 0), (0, 1))))
+        contrast = np.linalg.norm(smooth_pigment[start] - smooth_pigment[end], axis=2)
+        evidence = jump * valid[start] * valid[end] * np.clip((contrast - .008) / .026, 0, 1)
+        support[start] = np.maximum(support[start], evidence)
+        support[end] = np.maximum(support[end], evidence)
+    if not np.any(support):
+        return np.zeros((len(coordinates), 3), np.float32)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    support = cv2.GaussianBlur(cv2.dilate(support, kernel), (0, 0), 2)
+    radius = np.arange(21, dtype=np.float32)
+    taps = np.exp(-.5 * (radius / 8) ** 2)
+    # Bilinear sampling can also read any of the four pixels next to the support.
+    requested = cv2.dilate((support > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    # The vertical pass may read up to len(taps) - 1 rows of the horizontal pass.
+    prior_rows = cv2.dilate(requested.astype(np.uint8),
+                            np.ones((2 * len(taps) - 1, 1), np.uint8)) > 0
+    across = filter_pigment(pigment, valid, barriers[1], 1, taps, prior_rows)
+    bounded = filter_pigment(across, valid, barriers[0], 0, taps, requested)
+    # Keep the original tonal distribution away from depth edges.
+    softened_mask = cv2.GaussianBlur(valid.astype(np.float32), (0, 0), 8)
+    unbounded = cv2.GaussianBlur(pigment * valid[..., None], (0, 0), 8)
+    delta = (bounded - unbounded / np.maximum(softened_mask[..., None], 1e-4)) * valid[..., None]
+    sample = coordinates[:, ::-1].T
+    weight = map_coordinates(support, sample, order=1)
+    weight *= map_coordinates(valid.astype(np.float32), sample, order=1) > .5
+    correction = np.column_stack([map_coordinates(channel, sample, order=1)
+                                  for channel in delta.transpose(2, 0, 1)])
+    return correction * weight[:, None]
+
+
 @njit(cache=True)
+def filter_pigment(image, mask, barrier, axis, taps, requested):
+    height, width = mask.shape
+    result = np.zeros_like(image)
+    for row in range(height):
+        for col in range(width):
+            if not (mask[row, col] and requested[row, col]):
+                continue
+            color = image[row, col].copy()
+            total = 1.
+            for sign in (-1, 1):
+                for distance in range(1, len(taps)):
+                    step = sign * distance
+                    y = row + (step if axis == 0 else 0)
+                    x = col + (step if axis == 1 else 0)
+                    if not (0 <= x < width and 0 <= y < height and mask[y, x]):
+                        break
+                    if barrier[y - (sign > 0 and axis == 0), x - (sign > 0 and axis == 1)]:
+                        break
+                    weight = taps[distance]
+                    for channel in range(3):
+                        color[channel] += weight * image[y, x, channel]
+                    total += weight
+            result[row, col] = color / total
+    return result
+
+
 def raster_depth(triangles, depths, height, width):
+    return raster_visible_surface(triangles, depths, height, width, np.empty(0, np.int32))[0]
+
+
+@njit(cache=True)
+def raster_visible_surface(triangles, depths, height, width, owner_ids):
     depth = np.full((height, width), -np.inf, np.float32)
+    keep_owners = len(owner_ids) != 0
+    owners = np.full((height, width) if keep_owners else (0, 0), -1, np.int32)
     for index in range(len(triangles)):
         a, b, c = triangles[index]
         ab, ac = b - a, c - a
@@ -189,5 +532,9 @@ def raster_depth(triangles, depths, height, width):
                 u = ((x-a[0])*ac[1] - (y-a[1])*ac[0]) / det
                 v = (ab[0]*(y-a[1]) - ab[1]*(x-a[0])) / det
                 if u >= -1e-5 and v >= -1e-5 and u+v <= 1.00001:
-                    depth[y, x] = max(depth[y, x], da * (1-u-v) + db*u + dc*v)
-    return depth
+                    z = da * (1-u-v) + db*u + dc*v
+                    if z > depth[y, x]:
+                        depth[y, x] = z
+                        if keep_owners:
+                            owners[y, x] = owner_ids[index]
+    return depth, owners

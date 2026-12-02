@@ -26,7 +26,9 @@ static func apply(mesh: MeshInstance3D, strength: float = 0.27) -> ShaderMateria
 	var material := ShaderMaterial.new()
 	material.shader = shader_for(base)
 	material.set_shader_parameter("base_color", base.albedo_texture)
-	if base.resource_name == "Hair - Baked Grain and Accessories" and base.roughness_texture != null:
+	if base.resource_name.begins_with("Hair - Clean Strand Bake"):
+		material.set_shader_parameter("soft_hair_diffuse", true)
+	if base.resource_name.ends_with(" and Accessories") and base.roughness_texture != null:
 		material.set_shader_parameter("material_map", base.roughness_texture)
 		material.set_shader_parameter("use_material_map", true)
 	material.set_shader_parameter("highlight_strength", strength)

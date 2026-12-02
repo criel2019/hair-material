@@ -8,6 +8,7 @@ uniform vec4 secondary_color : source_color = vec4(1.0, 0.94, 0.90, 1.0);
 uniform float highlight_strength : hint_range(0.0, 1.5) = 0.27;
 uniform float broadness : hint_range(8.0, 90.0) = 61.0;
 uniform float band_shift : hint_range(-0.45, 0.45) = -0.12;
+uniform bool soft_hair_diffuse = false;
 varying vec3 hair_axis;
 varying float strand_sheen;
 varying vec3 accessory;
@@ -33,7 +34,8 @@ float sheen(vec3 axis, vec3 half_vector, float exponent) {
 void light() {
 	float facing = max(dot(NORMAL, LIGHT), 0.0);
 	vec3 incident = LIGHT_COLOR * ATTENUATION / PI;
-	DIFFUSE_LIGHT += incident * facing * (1.0 - accessory.r * accessory.b * 0.38);
+	float hair_diffuse = soft_hair_diffuse ? mix(facing, 0.08 + 0.74 * facing, 1.0 - accessory.r) : facing;
+	DIFFUSE_LIGHT += incident * hair_diffuse * (1.0 - accessory.r * accessory.b * 0.38);
 	vec3 half_vector = normalize(LIGHT + VIEW);
 	vec3 axis = normalize(hair_axis - NORMAL * dot(hair_axis, NORMAL));
 	// A narrow band and a softer offset band travel across the strands as light moves.

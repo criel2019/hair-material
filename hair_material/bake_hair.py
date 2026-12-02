@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import time
 
@@ -12,9 +13,11 @@ import numpy as np
 import xatlas
 
 from .card import HairCard, align_card_charts, bake, card_tangents, direction_agreement, png, project, rasterize
+from . import clean_strands
 from .crown import CrownGuide
 from .glb import Builder, decode, load_surface, read
 from .lock_uv import LockLayout, surface_metrics
+from .overlays import thin_overlays
 from .part_layout import fit_parts
 from .reference import HairstyleReference
 
@@ -129,15 +132,19 @@ def pack_locks(positions, faces, layout, size):
                                   "occupancy": round(atlas.get_utilization(0), 4)}
 
 
-def write_authoring(stage, xyz, normal, faces, parts, card_uv, card, controls, colors):
+def write_authoring(stage, xyz, normal, faces, parts, card_uv, card, controls, colors, *, generated_strands=False):
     laid_out = Builder()
-    laid_out.doc["samplers"][0]["wrapS"] = 33648  # MIRRORED_REPEAT
+    laid_out.doc["samplers"][0]["wrapS"] = 10497 if generated_strands else 33648
     colored = Builder()
     white = colored.texture("White", png(np.full((2, 2, 3), 255, np.uint8)))
     colored_material = colored.material("Reference Color Before Grain", white, double_sided=True)
-    width, height = card.image.shape[1], card.image.shape[0]
-    u, v = np.meshgrid(np.linspace(0, 1, width), np.linspace(0, 1, height))
-    pixels = card.paint(u.ravel(), v.ravel(), controls.grain, controls.gradient, 1).reshape(height, width, 3)
+    if generated_strands:
+        preview = clean_strands.card_preview(card.gradient, controls.grain, controls.gradient)
+        pixels = np.rint(preview * 255).astype(np.uint8)
+    else:
+        height, width = card.image.shape[:2]
+        u, v = np.meshgrid(np.linspace(0, 1, width), np.linspace(0, 1, height))
+        pixels = card.paint(u.ravel(), v.ravel(), controls.grain, controls.gradient, 1).reshape(height, width, 3)
     texture = laid_out.texture("Large Strand Card", png(pixels))
     material = laid_out.material("Reference Grain and Gradient", texture, double_sided=True)
     linear_colors = np.where(colors <= .04045, colors / 12.92,
@@ -192,11 +199,19 @@ def verify_runtime(path, positions, normals, faces, source):
 
 def finish(controls):
     started = time.perf_counter()
+    strand_finish = getattr(controls, "strand_finish", "legacy")
+    clean = strand_finish == "clean"
+    generated_strands = clean and controls.reference_kind == "hairstyle" and controls.grain_card is None
     concept = None
     if controls.reference_kind == "hairstyle":
         concept = HairstyleReference.load(controls.reference, controls.crop)
-        reference = (HairCard.load(controls.grain_card, None) if controls.grain_card
-                     else HairCard.from_image(concept.make_card_image()))
+        if clean:
+            concept.color = clean_strands.pigment_field(concept)
+        if controls.grain_card is not None:
+            reference = HairCard.load(controls.grain_card, None)
+        else:
+            image = clean_strands.card_preview(concept.gradient) if generated_strands else concept.make_card_image()
+            reference = HairCard.from_image(image)
         reference.gradient = concept.gradient
     else:
         reference = HairCard.load(controls.reference, controls.crop)
@@ -207,14 +222,61 @@ def finish(controls):
     if np.ptp(xyz[:, 1]) < 1e-8:
         raise ValueError("Hair must have vertical extent in glTF Y-up coordinates.")
     heights = (xyz[:, 1].max() - xyz[:, 1]) / np.ptp(xyz[:, 1])
-    projection = concept.projection(xyz, faces, controls.reference_view) if concept is not None else None
-    color = None
-    if controls.authoring:
-        base_projection = projection.sample(concept, xyz, normals) if projection is not None else None
-        color = (reference.paint(np.zeros_like(heights), heights, 0, controls.gradient, 1,
-                                 projected=base_projection) / 255).astype(np.float32)
     source, part_faces, card_uv, field, parts = fit_parts(
         xyz, normals, faces, primitive, controls.root, controls.parts, controls.density)
+    projection = None
+    overlap_weight = None
+    if concept is not None:
+        face_owners = None
+        if not clean and controls.reference_detail != "off" and controls.grain > 0 and len(parts) > 1:
+            face_owners = np.full(len(faces), -1, np.int32)
+            for index, part in enumerate(parts):
+                face_owners[part["face_ids"]] = index
+        projection = concept.projection(xyz, faces, controls.reference_view, face_owners)
+        if generated_strands:
+            overlap_weight = clean_strands.overlap_pigment_weight(projection, concept)
+    views = []
+    if clean and concept is not None:
+        views.append((concept, projection, overlap_weight, controls.reference, controls.reference_view))
+        for path, view in getattr(controls, "extra_references", []):
+            extra = HairstyleReference.load(path, None)
+            extra.color = clean_strands.pigment_field(extra)
+            extra_projection = extra.projection(xyz, faces, view, None)
+            views.append((extra, extra_projection,
+                          clean_strands.overlap_pigment_weight(extra_projection, extra) if generated_strands else None,
+                          path, view))
+        for _, view_projection, _, path, view in views:
+            if view_projection.iou < .65:
+                print(f"Warning: {path.name} matches the mesh silhouette poorly from view "
+                      f"{tuple(round(float(x), 3) for x in view)} (IoU {view_projection.iou:.2f} < 0.65); "
+                      "its colors are not applied. Make the reference from this mesh at that view.",
+                      file=sys.stderr)
+
+    def pigment(at, at_normals):
+        return clean_strands.combine_views([
+            clean_strands.sample_pigment(view_projection, view_concept, at, at_normals, weight)
+            for view_concept, view_projection, weight, _, _ in views])
+
+    def filled_pigment(at, at_normals):
+        # Unseen surfaces continue the reference straight through, under the observed color.
+        return clean_strands.apply_fill(pigment(at, at_normals), clean_strands.through_pigment(
+            [(view_projection, view_concept) for view_concept, view_projection, _, _, _ in views],
+            at, at_normals))
+
+    unseen_vertices = int((pigment(xyz, normals)[1] < .45).sum()) if views else 0
+    color = None
+    if controls.authoring:
+        base_projection = None
+        if views:
+            base_projection = filled_pigment(xyz, normals)
+        elif projection is not None:
+            base_projection = projection.sample(concept, xyz, normals)
+        color = (reference.paint(np.zeros_like(heights), heights, 0, controls.gradient, 1,
+                                 projected=base_projection) / 255).astype(np.float32)
+    transfer_detail = (not clean and projection is not None and projection.allows_detail
+                       and controls.reference_detail == "auto" and controls.grain > 0)
+    shading_normals, overlays = (thin_overlays(projection, xyz, normals, faces, parts)
+                                 if transfer_detail else (normals, []))
     part_xyz, part_normals = xyz[source], normals[source]
     # Prepare card patches for broad surfaces before allocating the final UVs.
     # Coil/ribbon pieces retain their explicitly unwound positions on the card.
@@ -230,7 +292,7 @@ def finish(controls):
                 patch_field[patch_ids], controls.reference_flow)
         patch_uv[patch_ids, 0] = align_card_charts(
             patch_xyz[patch_ids], patch_normals[patch_ids], patch_field[patch_ids], local.reshape(-1, 3),
-            patch_uv[patch_ids, 0], patch_source[patch_ids], controls.density)
+            patch_uv[patch_ids, 0], patch_source[patch_ids], controls.density, smooth_flow=generated_strands)
     layout_seconds = time.perf_counter() - begin_mesh
     color_v = heights[source[patch_source]]
     lock_layout = LockLayout(controls.lock_layout, xyz, faces) if controls.lock_layout else None
@@ -239,10 +301,11 @@ def finish(controls):
         mapping, wrapped, uv = unwrap(patch_xyz, patch_faces, controls.size)
     else:
         mapping, wrapped, uv, packing = pack_locks(patch_xyz, patch_faces, lock_layout, controls.size)
+    patch_normals = shading_normals[source[patch_source]]
     surface = np.column_stack([patch_uv[mapping], color_v[mapping]])
     crown = CrownGuide(controls.crown_guide, xyz, faces, primitive) if controls.crown_guide else None
     if concept is not None or crown is not None or lock_layout is not None:
-        surface = np.column_stack([surface, patch_xyz[mapping], patch_normals[mapping]])
+        surface = np.column_stack([surface, patch_xyz[mapping], part_normals[patch_source[mapping]]])
     corners = surface[wrapped]
     if crown is not None:
         guided_faces = patch_faces[crown.face_mask > 0]
@@ -252,14 +315,30 @@ def finish(controls):
                                               local_faces.reshape(-1, 3), patch_source[vertices])
         mask = np.broadcast_to(crown.face_mask[:, None, None], (len(faces), 3, 1))
         corners = np.concatenate([corners, mask], axis=2)
+    if transfer_detail:
+        corners = np.concatenate([corners, patch_field[mapping][wrapped]], axis=2)
+    if generated_strands:
+        from .clump_tone import corner_tone
+
+        corners = np.concatenate([corners, corner_tone(corners)], axis=2)
     points, coverage, footprint = rasterize(uv[wrapped], corners, controls.size)
+    clump_tone = points[:, :, -1] if generated_strands else None
     projected = None
+    reference_detail = None
     if concept is not None:
         valid = coverage != 0
-        projected = projection.sample(concept, points[valid, 3:6], points[valid, 6:9])
+        positions, normals_at_texels = points[valid, 3:6], points[valid, 6:9]
+        if clean:
+            projected = filled_pigment(positions, normals_at_texels)
+        elif transfer_detail:
+            projected, reference_detail = projection.sample_registered(
+                concept, positions, normals_at_texels, points[valid, -3:])
+        else:
+            projected = projection.sample(concept, positions, normals_at_texels)
     texture = bake(reference, points, coverage, footprint, controls.grain, controls.gradient,
                    1, projected, crown, lock_layout if controls.lock_detail != "legacy" else None,
-                   controls.lock_detail)
+                   controls.lock_detail, reference_detail, generated_strands=generated_strands,
+                   clump_tone=clump_tone)
     if lock_layout is not None and controls.lock_detail == "authored":
         patch_field = lock_layout.tangents(patch_xyz, patch_normals, patch_field)
     tangent = project(patch_field, patch_normals)
@@ -282,17 +361,18 @@ def finish(controls):
         stage.mkdir()
         runtime = stage / "hair.glb"
         output = Builder()
-        material = output.material("Hair - Baked Grain", output.texture("Hair Base Color", atlas_png),
+        material_name = "Hair - Clean Strand Bake" if clean else "Hair - Baked Grain"
+        material = output.material(material_name, output.texture("Hair Base Color", atlas_png),
                                    double_sided=double_sided, anisotropy=.25, roughness=.74)
         output.mesh("Baked Hair", patch_xyz[mapping], patch_normals[mapping], uv, wrapped,
                     material, tangent[mapping])
         output.write(runtime)
-        verify_runtime(runtime, xyz, normals, faces, controls.mesh)
+        verify_runtime(runtime, xyz, shading_normals, faces, controls.mesh)
         (stage / "hair_base_color.png").write_bytes(atlas_png)
         (stage / "grain_card.png").write_bytes(png(np.rint(reference.image * 255).astype(np.uint8)))
         if controls.authoring:
             write_authoring(stage, patch_xyz, patch_normals, patch_faces, parts, patch_uv,
-                            reference, controls, color[source[patch_source]])
+                            reference, controls, color[source[patch_source]], generated_strands=generated_strands)
             if lock_layout is not None:
                 card = np.hstack([lock.grain_image() for lock in lock_layout.locks])
                 preview = np.rint(np.clip(.5 + card * 2, 0, 1) * 255).astype(np.uint8)
@@ -305,7 +385,14 @@ def finish(controls):
             "reference_sha256": hashlib.sha256(controls.reference.read_bytes()).hexdigest(),
             "reference_kind": controls.reference_kind,
             "reference_silhouette_iou": round(projection.iou, 4) if concept is not None else None,
+            "reference_views": [{"reference": str(Path(path).resolve()), "view": [float(x) for x in view],
+                                 "silhouette_iou": round(view_projection.iou, 4)}
+                                for _, view_projection, _, path, view in views],
+            "unseen_vertices": unseen_vertices,
             "reference_color_texels": int((projected[1] > .15).sum()) if projected is not None else 0,
+            "reference_detail": ("off" if clean else controls.reference_detail) if concept is not None else None,
+            "reference_detail_texels": int((reference_detail[1] > .15).sum()) if reference_detail is not None else 0,
+            "overlay_shading_vertices": overlays,
             "grain_card": str(controls.grain_card.resolve()) if controls.grain_card else None,
             "grain_card_sha256": (hashlib.sha256(controls.grain_card.read_bytes()).hexdigest()
                                   if controls.grain_card else None),
@@ -321,7 +408,8 @@ def finish(controls):
                                   if controls.parts else None),
             "parts": len(parts), "triangles": len(faces), "vertices_before": len(xyz),
             "vertices_after": len(mapping), "runtime_primitives": 1,
-            "geometry_and_normals_verified": True, "texture_size": controls.size,
+            "geometry_and_normals_verified": True, "source_normals_preserved": not overlays,
+            "texture_size": controls.size,
             "covered_texels": int(coverage.sum()), "runtime_glb_bytes": runtime.stat().st_size,
             "grain_alignment_baked": round(direction_agreement(patch_xyz[mapping], patch_field[mapping],
                                                                wrapped, surface[:, 0]), 5) if crown is None else None,
@@ -335,6 +423,8 @@ def finish(controls):
             "input_seconds": round(begin_mesh - started, 3),
             "total_seconds": round(time.perf_counter() - started, 3),
         }
+        if clean:
+            report["strand_finish"] = strand_finish
         (stage / "hair_bake.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         stage.rename(destination)
     print(json.dumps(report, ensure_ascii=True))
@@ -350,8 +440,16 @@ def main():
     parser.add_argument("--grain-card", type=Path, help="Optional separate texture for this hairstyle's grain.")
     parser.add_argument("--reference-view", type=float, nargs=3, default=(0., 0., 1.),
                         metavar=("X", "Y", "Z"), help="From the center of the mesh toward the concept camera.")
+    parser.add_argument("--extra-reference", action="append", nargs=4, default=[],
+                        metavar=("IMAGE", "X", "Y", "Z"),
+                        help="Clean finish: another view of the same hairstyle (e.g. back), made from this mesh "
+                             "at view X Y Z. Repeatable. Surfaces no view shows continue the nearest seen color.")
     parser.add_argument("--reference-flow", type=float, default=.68,
                         help="Maximum weight of reference strand direction on broad surfaces, 0–1.")
+    parser.add_argument("--reference-detail", choices=("auto", "off"), default="auto",
+                        help="Transfer the visible concept strokes, or use only card detail for comparison.")
+    parser.add_argument("--strand-finish", choices=("legacy", "clean"), default="legacy",
+                        help="Clean uses broad reference color, tapered card strokes and softer dynamic lighting.")
     parser.add_argument("--parts", type=Path,
                         help="Optional normalized region definitions for locks welded together in the source.")
     parser.add_argument("--crown-guide", type=Path,
@@ -366,7 +464,9 @@ def main():
     parser.add_argument("--root", type=float, nargs=3, metavar=("X", "Y", "Z"),
                         help="Optional crown position in glTF coordinates.")
     parser.add_argument("--grain", type=float, default=1.3, help="Strength of the reference strand detail.")
-    parser.add_argument("--gradient", type=float, default=1.0, help="Strength of root-to-tip color variation.")
+    parser.add_argument("--gradient", type=float, default=1.0,
+                        help="Color contrast around the reference's middle tone: scales root-to-tip variation "
+                             "and the projected reference colors alike (0 gives one flat color).")
     parser.add_argument("--density", type=float, default=1.0, help="Across-strand sample frequency.")
     parser.add_argument("--authoring", action="store_true", help="Export separated parts with the large card for review.")
     settings = parser.parse_args()
@@ -376,6 +476,13 @@ def main():
         parser.error("Use reference-flow 0–1.")
     if settings.reference_kind == "card" and settings.grain_card is not None:
         parser.error("--grain-card is for whole-hairstyle inputs.")
+    try:
+        settings.extra_references = [(Path(item[0]), tuple(float(x) for x in item[1:]))
+                                     for item in settings.extra_reference]
+    except ValueError:
+        parser.error("--extra-reference takes IMAGE X Y Z.")
+    if settings.extra_references and (settings.strand_finish != "clean" or settings.reference_kind != "hairstyle"):
+        parser.error("--extra-reference requires --strand-finish clean with a hairstyle reference.")
     if settings.lock_layout is None and settings.lock_detail != "authored":
         parser.error("--lock-detail requires --lock-layout.")
     try:
