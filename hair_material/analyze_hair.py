@@ -22,6 +22,8 @@ import cv2
 import numpy as np
 from numba import njit
 from PIL import Image, ImageDraw, ImageFont
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 from .glb import load_surface, unit
 from .part_layout import split_parts
@@ -42,7 +44,7 @@ LAYER_VIEWS = {"below": (0., -.94, .342)}
 # layer colour there shows as specks along the lock edges. A head sphere keeps them from
 # looking into the cap through the face opening.
 EXPOSURE_VIEWS = [(np.cos(e) * np.sin(a), np.sin(e), np.cos(e) * np.cos(a))
-                  for e in np.radians([0, 30, 60]) for a in np.radians(np.arange(0, 360, 45))]
+                  for e in np.radians([0, 30, 60]) for a in np.radians(np.arange(0, 360, 22.5))]
 HEAD_SCALE = .90      # head sphere radius as a share of the radius fitted to the crown
 SIZE = 1024
 MARGIN = 48
@@ -52,6 +54,7 @@ HIDDEN_SEEN = .25     # ... and the surface counts as hidden when no view sees i
 LAYER_SHARE = .03     # offer layers of a kind when its hidden faces make up 3 % of the hair area
 VIEW_SHARE = .005     # a view gets its own layer from 0.5 %; smaller groups join their next best view
 LAYER_FILL = .07      # ... and only when its pieces fill 7 % of their render (references need 5 %)
+REGION_SHARE = .001   # hidden regions under 0.1 % of the hair area are visibility noise and join the outer hair
 SAMPLES = np.array([[1/3, 1/3, 1/3], [.6, .2, .2], [.2, .6, .2], [.2, .2, .6]], np.float32)
 
 
@@ -187,10 +190,18 @@ def label_render(view, xyz, normals, faces, face_component, colors):
     return image, shown
 
 
-def face_samples(xyz, normals, faces):
+def face_samples(xyz, normals, faces, double_sided=False):
+    """Sample points and the normal of the side a renderer shows. A single-sided mesh shows the
+    side its winding faces; smoothed vertex normals point elsewhere on the folded edges of strand
+    cards, and a layer colour there shows on the outside. A double-sided mesh shows both sides,
+    so its face keeps the side its vertex normals name."""
     points = np.einsum("sk,fkc->fsc", SAMPLES, xyz[faces])
-    face_normals = unit(normals[faces].mean(1))
-    return points, face_normals
+    corners = xyz[faces]
+    geometric = unit(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]))
+    authored = normals[faces].mean(1)
+    if double_sided:
+        geometric *= np.where(np.einsum("fc,fc->f", geometric, authored) < 0, -1, 1)[:, None]
+    return points, geometric.astype(np.float32)
 
 
 def visibility(view, depth, points, face_normals):
@@ -282,6 +293,47 @@ def exposed(xyz, faces, points, face_normals, centre, radius, double_sided):
     return best
 
 
+def face_neighbours(faces):
+    """Faces sharing an edge, as a sparse matrix."""
+    edges = np.sort(np.stack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], 1).reshape(-1, 2), 1)
+    owner = np.repeat(np.arange(len(faces)), 3)
+    _, edge = np.unique(edges, axis=0, return_inverse=True)
+    order = np.argsort(edge.ravel(), kind="stable")
+    same = np.flatnonzero(edge.ravel()[order][1:] == edge.ravel()[order][:-1])
+    a, b = owner[order][same], owner[order][same + 1]
+    pairs = coo_matrix((np.ones(len(a)), (a, b)), shape=(len(faces),) * 2)
+    return (pairs + pairs.T).tocsr()
+
+
+def regions(mask, neighbours, areas):
+    """Edge-connected regions of the faces in mask: the faces, each face's region label and
+    each face's region area."""
+    selected = np.flatnonzero(mask)
+    if not len(selected):
+        return selected, selected, np.zeros(0)
+    _, label = connected_components(neighbours[selected][:, selected], directed=False)
+    return selected, label, np.bincount(label, areas[selected])[label]
+
+
+def clean_regions(mask, neighbours, areas, total_area):
+    """Visibility is judged per triangle, so single triangles flip in and out along a strand.
+    Hidden regions too small to be a layer of hair go back to the outer hair, and small holes
+    inside a hidden region join it: a layer colour must cover whole stretches of a lock, never a
+    lone triangle among outer strands. Larger regions keep their exact outline, so a hidden lock
+    is not shortened at its ends."""
+    mask = mask.copy()
+    selected, _, area = regions(mask, neighbours, areas)
+    mask[selected[area < REGION_SHARE * total_area]] = False
+    # A hole is a small open region bordered by hidden faces; a separate small piece of the mesh
+    # with no hidden neighbour stays outer hair.
+    selected, label, area = regions(~mask, neighbours, areas)
+    small = area < REGION_SHARE * total_area
+    touches = np.asarray(neighbours[selected] @ mask.astype(np.float64)).ravel() > 0
+    bordered = np.bincount(label, touches & small, label.max() + 1 if len(label) else 0) > 0
+    mask[selected[small & bordered[label]]] = True
+    return mask
+
+
 def layer_fill(view, xyz, faces, chosen):
     """Share of the layer render its pieces cover; scattered slivers cannot be read back as a reference."""
     vertices, local = np.unique(faces[chosen].ravel(), return_inverse=True)
@@ -322,7 +374,7 @@ def analyze(mesh, nodes, output):
     areas = .5 * np.linalg.norm(np.cross(xyz[faces[:, 1]] - xyz[faces[:, 0]], xyz[faces[:, 2]] - xyz[faces[:, 0]]), axis=1)
     total_area = float(areas.sum())
     colors = palette(len(pieces))
-    points, face_normals = face_samples(xyz, normals, faces)
+    points, face_normals = face_samples(xyz, normals, faces, double_sided)
     output.mkdir(parents=True, exist_ok=True)
 
     views, facing, seen, view_reports = {}, {}, {}, {}
@@ -350,8 +402,11 @@ def analyze(mesh, nodes, output):
     cap_centre, cap_radius = fit_cap(xyz)
     exposure = exposed(xyz, faces, points, face_normals, cap_centre, cap_radius, double_sided)
     hidden = (facing_all.max(0) > FACING) & (seen_all < HIDDEN_SEEN) & (exposure < HIDDEN_SEEN)
+    neighbours = face_neighbours(faces)
+    hidden = clean_regions(hidden, neighbours, areas, total_area)
     outward = np.einsum("fc,fc->f", face_normals, xyz[faces].mean(1) - cap_centre) > 0
-    kinds = {"lining": hidden & ~outward, "under": hidden & outward}
+    kinds = {"lining": clean_regions(hidden & ~outward, neighbours, areas, total_area)}
+    kinds["under"] = clean_regions(hidden & ~kinds["lining"], neighbours, areas, total_area)
 
     # Every hidden face of a kind goes to exactly one layer, so no hidden face is left to the
     # outer fill next to a painted neighbour: views with too few faces hand them to the next best.
@@ -413,7 +468,8 @@ def analyze(mesh, nodes, output):
         "layers": layers,
         "views": view_reports,
         "thresholds": {"facing": FACING, "hidden_seen": HIDDEN_SEEN, "layer_share": LAYER_SHARE,
-                       "view_share": VIEW_SHARE, "layer_fill": LAYER_FILL, "head_scale": HEAD_SCALE},
+                       "view_share": VIEW_SHARE, "layer_fill": LAYER_FILL, "head_scale": HEAD_SCALE,
+                       "region_share": REGION_SHARE},
     }
     (output / "analysis.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report

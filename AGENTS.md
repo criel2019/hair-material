@@ -27,7 +27,7 @@ Add `--node NAME` (repeatable) when the scene holds more than hair. The folder t
 | --- | --- |
 | `base_front.png`, `base_back.png`, `base_left.png`, `base_right.png` | Plain renders. Paint outer references over these. |
 | `components_*.png` | The same views (front, back, left, right), each connected component in its own colour with its number. Very small components may have no number; find them in `analysis.json`. |
-| `hidden_*.png` | Hidden surfaces drawn through the hair: red = inner lining, blue = hair covered by other hair. A surface counts as hidden only when no camera around and above the head sees it (on a double-sided mesh, from either side). |
+| `hidden_*.png` | Hidden surfaces drawn through the hair: red = inner lining, blue = hair covered by other hair. A surface counts as hidden only when no camera around and above the head sees the side a renderer shows (its winding; on a double-sided mesh, either side). |
 | `base_layer_*.png`, `layer_*.json` | One render (on black) and one layer file per hidden layer. Paint layer references over these. |
 | `analysis.json` | Component features, `accessory_shortlist`, `hidden` area shares, `layers`, self-test IoUs. |
 
@@ -75,6 +75,14 @@ through. When you paint layers, paint every layer of the kind the design colours
 (outer side of hair covered by another lock). An inner colour (the hair under the top layer
 is dyed) colours both kinds; a coloured lining or cap inside alone colours only `lining`. A
 partial set of one kind leaves patches.
+
+An inner colour is a dyed under-layer, as hairdressers place it: it starts around ear or
+temple level and runs to the tips, and shows only as glimpses between and under the outer
+locks. The outer locks, the crown and the inside of the crown stay the base colour. Write
+`DESIGN` that way: base colour on every outer lock, the inner colour only below ear level
+(about the upper 40 % of a front or back image stays base colour), and on a layer image the
+base colour above ear level. Skip a layer that lies above ear level (the inside of the
+crown seen from below). Do not colour the whole inside of the hair.
 
 ## 4. Paint the images
 
@@ -137,7 +145,9 @@ it in the report; below 0.80, leave that image out (the bake fills its surfaces 
 others) and say so. The bake itself still uses images down to 0.65, but such an image puts
 colour on the wrong strands.
 Also look at each image: it must follow the design, have no face or text, and keep the
-background transparent. A layer image belongs to the analysis it was painted over; after
+background transparent. Check where each colour lies, not only that it appears: an outer
+lock painted in the inner colour, or an inner colour filling most of the lower hair, is a
+failed image even at a high IoU. Repaint it with the placement spelled out. A layer image belongs to the analysis it was painted over; after
 running `analyze_hair` again, check it against the new layer file and repaint when it fails.
 
 ## 6. Bake and decorate
@@ -159,20 +169,20 @@ appear there. A bake takes a few minutes and about 6 MB at `--size 2048`.
 
 Start with the path of the final GLB. Then list, briefly: the accessories you chose (with
 component numbers), the images you painted and their IoUs, the layers you skipped and why.
-If you can render the GLB (Godot, Blender or a glTF viewer), look at it from the front, back,
-side and below with back faces culled, as a game shows it, and fix what a new image can fix
-before reporting: an outer colour in the wrong place (repaint or add that view) or a missing
-layer colour (add the layer image). On coarse meshes a layer colour can show as triangle
-patches along the edge of a strand, because each triangle belongs wholly to one side;
-another image does not remove these, so name them in the report.
+Before reporting, render the GLB (Godot, Blender or a glTF viewer) from the front, back, side
+and below with back faces culled, as a game shows it, and look at where each colour lies; a
+passing IoU does not show that. Fix what a new image can fix before reporting: an outer colour in the wrong place (repaint or add that view) or a missing
+layer colour (add the layer image). A layer colour showing on the outside of the hair is not
+fixed by another image: compare `hidden_*.png` with the render and name it in the report.
 
 ## Thresholds
 
 | Value | Where | Meaning |
 | --- | --- | --- |
 | 0.30 | `analyze_hair` `FACING` | A view faces a surface when the normal's cosine with the view exceeds this. |
-| 0.25 | `analyze_hair` `HIDDEN_SEEN` | A facing surface is hidden when neither an outer view nor an exposure camera (every 45° around, at 0°, 30° and 60° up) sees it more than this. |
+| 0.25 | `analyze_hair` `HIDDEN_SEEN` | A facing surface is hidden when neither an outer view nor an exposure camera (every 22.5° around, at 0°, 30° and 60° up) sees it more than this. |
 | 0.90 | `analyze_hair` `HEAD_SCALE` | Head sphere for the exposure cameras, as a share of the radius fitted to the crown. |
+| 0.1 % | `analyze_hair` `REGION_SHARE` | Hidden regions smaller than this share of the hair area go back to the outer hair; smaller holes inside a hidden region join it. |
 | 3 % | `analyze_hair` `LAYER_SHARE` | Layers of a kind are offered when its hidden faces cover 3 % of the hair area. |
 | 0.5 %, 7 % | `analyze_hair` `VIEW_SHARE`, `LAYER_FILL` | A view gets its own layer from 0.5 % of the area and 7 % render fill; smaller groups join their next best view. |
 | 0.90 | `check_reference` | Silhouette IoU a painted image must reach. |

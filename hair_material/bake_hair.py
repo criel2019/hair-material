@@ -15,7 +15,7 @@ import xatlas
 from .card import HairCard, align_card_charts, bake, card_tangents, direction_agreement, png, project, rasterize
 from . import clean_strands
 from .crown import CrownGuide
-from .glb import Builder, decode, load_surface, read
+from .glb import Builder, decode, load_surface, read, unit
 from .lock_uv import LockLayout, surface_metrics
 from .overlays import thin_overlays
 from .part_layout import fit_parts
@@ -214,6 +214,16 @@ def load_layer(path, layer_file, xyz, faces, generated_strands):
             "concept": concept, "projection": projection, "weight": weight}
 
 
+def shown_side(normals, winding, agreement=.5):
+    """Normals for choosing a reference on a single-sided mesh. A renderer shows only the side a
+    triangle's winding faces; on the folded edges of strand cards the smoothed normals point
+    elsewhere, and the opposite view's colour would show there in triangle patches. Normals that
+    agree with the winding stay smooth; the rest turn toward it."""
+    normals = normals * np.where(np.sum(normals * winding, axis=1) < 0, -1, 1)[:, None]
+    agree = np.sum(normals * winding, axis=1)
+    return unit(normals + 4 * np.maximum(agreement - agree, 0)[:, None] * winding)
+
+
 def apply_layers(layers, projected, owner, positions, normals):
     """Layer pigment replaces the outer views' pigment on its faces wherever the layer image is confident."""
     color, strength = projected[0].copy(), projected[1].copy()
@@ -354,6 +364,11 @@ def finish(controls):
                                               local_faces.reshape(-1, 3), patch_source[vertices])
         mask = np.broadcast_to(crown.face_mask[:, None, None], (len(faces), 3, 1))
         corners = np.concatenate([corners, mask], axis=2)
+    winding_channel = None
+    if clean and concept is not None and not double_sided:
+        winding_channel = corners.shape[2]
+        winding = unit(np.cross(xyz[faces[:, 1]] - xyz[faces[:, 0]], xyz[faces[:, 2]] - xyz[faces[:, 0]]))
+        corners = np.concatenate([corners, np.broadcast_to(winding[:, None, :], (len(faces), 3, 3))], axis=2)
     layer_channel = None
     if layers:
         layer_channel = corners.shape[2]
@@ -374,6 +389,9 @@ def finish(controls):
     if concept is not None:
         valid = coverage != 0
         positions, normals_at_texels = points[valid, 3:6], points[valid, 6:9]
+        if winding_channel is not None:
+            normals_at_texels = shown_side(unit(normals_at_texels),
+                                           unit(points[valid, winding_channel:winding_channel + 3]))
         if clean:
             projected = filled_pigment(positions, normals_at_texels)
             if layers:
