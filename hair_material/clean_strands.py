@@ -115,23 +115,52 @@ def _outside_distance(reference):
     return reference._outside
 
 
-def _filled_color(reference):
-    """Broad pigment regions only, continued outside the silhouette with the nearest hair color.
+def _robust_blur(reference, sigma):
+    """Majority color in an elliptical window, so thin minority strokes do not tint it."""
+    coverage = (reference.mask > 0).astype(np.float32)
+    size = max(reference.mask.shape)
+    blur = lambda image: cv2.GaussianBlur(image, (0, 0), sigma[0] * size, sigmaY=sigma[1] * size)
+    plain_weight = blur(coverage)
+    broad = blur(reference.rgb * coverage[:, :, None]) / np.maximum(plain_weight[:, :, None], .001)
+    for _ in range(4):
+        agreement = np.exp(-((reference.rgb - broad) ** 2).sum(2) / (2 * .09**2)) * coverage
+        weight = blur(agreement)
+        robust = blur(reference.rgb * agreement[:, :, None]) / np.maximum(weight[:, :, None], 1e-6)
+        broad = np.where((weight > .05 * plain_weight)[:, :, None], robust, broad)
+    # Continue outside the silhouette with the nearest hair color.
+    hair = reference.mask > 0
+    _, labels = cv2.distanceTransformWithLabels(
+        (~hair).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    lookup = np.zeros((int(labels.max()) + 1, 3), np.float32)
+    lookup[labels[hair]] = broad[hair]
+    return np.where(hair[:, :, None], broad, lookup[labels]).astype(np.float32)
 
-    The wide blur keeps color blocks (splits, streaks, tips) and drops the reference's local
-    strand shadows, which would otherwise print through as dark blotches on the far side.
+
+def _filled_color(reference):
+    """Broad pigment regions only, with sharp edges where the reference has color blocks.
+
+    A wide blur keeps color blocks and drops the reference's local strand shadows, which would
+    otherwise print through as dark blotches on the far side. Every blur follows the local
+    majority color, so thin minority strokes (an inner color peeking between strands, single
+    streaks) do not spread into a tinted haze. Across a color edge the window narrows: a band
+    across the strands (tips, roots) uses a wide-and-short window, a split along them a
+    tall-and-narrow one, so neither edge is washed out nor broken into steps.
     """
     if getattr(reference, "_filled", None) is None:
-        hair = reference.mask > 0
-        coverage = hair.astype(np.float32)
-        sigma = max(reference.mask.shape) * .035
-        broad = (cv2.GaussianBlur(reference.rgb * coverage[:, :, None], (0, 0), sigma)
-                 / np.maximum(cv2.GaussianBlur(coverage, (0, 0), sigma)[:, :, None], .001))
-        _, labels = cv2.distanceTransformWithLabels(
-            (~hair).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
-        lookup = np.zeros((int(labels.max()) + 1, 3), np.float32)
-        lookup[labels[hair]] = broad[hair]
-        reference._filled = np.where(hair[:, :, None], broad, lookup[labels]).astype(np.float32)
+        size = max(reference.mask.shape)
+        broad = _robust_blur(reference, (.035, .035))
+        bands = _robust_blur(reference, (.05, .012))
+        splits = _robust_blur(reference, (.012, .05))
+        step = max(2, int(.012 * size))
+        across_rows = ((np.roll(bands, -step, 0) - np.roll(bands, step, 0)) ** 2).sum(2)
+        across_columns = ((np.roll(splits, -step, 1) - np.roll(splits, step, 1)) ** 2).sum(2)
+        across_rows = cv2.GaussianBlur(across_rows, (0, 0), .035 * size)
+        across_columns = cv2.GaussianBlur(across_columns, (0, 0), .035 * size)
+        edge = across_rows + across_columns
+        sharp = edge / (edge + .002)
+        rows = across_rows / np.maximum(edge, 1e-9)
+        edged = rows[:, :, None] * bands + (1 - rows)[:, :, None] * splits
+        reference._filled = (broad * (1 - sharp)[:, :, None] + edged * sharp[:, :, None]).astype(np.float32)
     return reference._filled
 
 
