@@ -22,6 +22,8 @@ class HairstyleReference:
     mask: np.ndarray
     gradient: np.ndarray
     color: np.ndarray
+    # Loaded image width and height, and where the cropped mask starts in it.
+    canvas: tuple | None = None
 
     @classmethod
     def load(cls, path, crop):
@@ -67,7 +69,8 @@ class HairstyleReference:
         gradient = cv2.GaussianBlur(gradient[:, None, :], (1, 0), len(y) / 44)[:, 0]
         weight = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), 8)
         color = cv2.GaussianBlur(rgb * mask[:, :, None], (0, 0), 8) / np.maximum(weight[:, :, None], .001)
-        return cls(rgb, mask, gradient, color)
+        canvas = (pixels.shape[1], pixels.shape[0], bbox[1].start, bbox[0].start)
+        return cls(rgb, mask, gradient, color, canvas)
 
     def make_card_image(self):
         """Extract short coherent strokes and align them lengthwise to build a card."""
@@ -99,7 +102,20 @@ class HairstyleReference:
         card = np.clip(palette[:, None] + profile[None, :, None] * 1.4, 0, 1).astype(np.float32)
         return taper_card(card)
 
-    def projection(self, positions, faces, view, face_owners=None):
+    def placed(self, placement):
+        """Image mapping of a render whose camera is known, for any resize of the same canvas.
+
+        `placement` gives the view-plane minimum `low`, and `scale` and `offset` as fractions
+        of a square canvas: canvas pixel centre = (coords - low) * scale + offset.
+        """
+        width, height, left, top = self.canvas
+        size = np.array([width, height], np.float32)
+        low = np.asarray(placement["low"], np.float32)
+        scale = np.float32(placement["scale"]) * size
+        margin = np.asarray(placement["offset"], np.float32) * size - .5 - np.array([left, top], np.float32)
+        return low, scale.astype(np.float32), margin.astype(np.float32)
+
+    def projection(self, positions, faces, view, face_owners=None, placement=None):
         forward = unit(np.asarray(view, np.float32))
         side = unit(np.cross([0, 1, 0], forward))
         if np.linalg.norm(side) < .5:
@@ -109,10 +125,13 @@ class HairstyleReference:
         coords = positions @ frame
         low = coords.min(axis=0)
         span = np.maximum(np.ptp(coords, axis=0), 1e-7)
-        yy, xx = np.where(self.mask)
-        margin = np.array([xx.min(), yy.min()], np.float32)
-        bounds = np.array([np.ptp(xx), np.ptp(yy)], np.float32)
-        scale = bounds / span[:2]
+        if placement is None:
+            yy, xx = np.where(self.mask)
+            margin = np.array([xx.min(), yy.min()], np.float32)
+            bounds = np.array([np.ptp(xx), np.ptp(yy)], np.float32)
+            scale = bounds / span[:2]
+        else:
+            low[:2], scale, margin = self.placed(placement)
         projected = (coords[:, :2] - low[:2]) * scale + margin
         owner_ids = np.empty(0, np.int32) if face_owners is None else face_owners
         depth, owners = raster_visible_surface(projected[faces], coords[:, 2][faces],
@@ -122,6 +141,27 @@ class HairstyleReference:
         rendered = np.isfinite(depth)
         silhouette_iou = np.count_nonzero(rendered & self.mask) / np.count_nonzero(rendered | self.mask)
         return Projection(frame, low, span, scale, margin, depth, float(silhouette_iou), owners)
+
+
+def layer_projection(concept, xyz, faces, spec):
+    """Project a layer reference onto its own faces; returns the projection and the face ids.
+
+    The layer image is framed on its own faces, so the projection is fitted to the same faces.
+    The base render's recorded camera survives specks the loader drops; a repainted image that
+    was reframed still matches by its silhouette, so the better fit wins.
+    """
+    if spec.get("triangles", len(faces)) != len(faces):
+        raise ValueError(f"The layer was made for a mesh with {spec['triangles']} triangles, not {len(faces)}.")
+    chosen = np.unique(np.asarray(spec["faces"], np.int64))
+    if not len(chosen) or chosen[0] < 0 or chosen[-1] >= len(faces):
+        raise ValueError("The layer lists faces outside this mesh.")
+    vertices, local = np.unique(faces[chosen].ravel(), return_inverse=True)
+    positions, local = xyz[vertices], local.reshape(-1, 3)
+    candidates = [concept.projection(positions, local, tuple(spec["view"]))]
+    width, height = concept.canvas[:2]
+    if "placement" in spec and abs(width - height) <= .01 * max(width, height):
+        candidates.append(concept.projection(positions, local, tuple(spec["view"]), placement=spec["placement"]))
+    return max(candidates, key=lambda candidate: candidate.iou), chosen
 
 
 @dataclass

@@ -41,6 +41,12 @@ python -m hair_material.bake_hair "hair.glb" "hairstyle.png" --output "baked" --
 - 頭頂部・前髪・横髪・毛先まで髪全体が見えること。顔は入れません。背景は透明または単色。
 - 標準の視点は glTF +Z 方向です。別方向の正投影画像には `--reference-view X Y Z`、余白の切り取りには `--crop LEFT TOP RIGHT BOTTOM` を使います。
 - 後ろ姿が違う髪（後ろだけ入ったメッシュカラーなど）は、同じメッシュから作った後ろ画像を追加します：`--extra-reference back.png 0 0 -1`。複数指定でき、各面は自分の方を向いた画像の色を使います。
+- 見えない面に独自の色がある場合（インナーカラー、色付きの内側）は、先にメッシュを解析します：`python -m hair_material.analyze_hair hair.glb --output analysis`。隠れた層ごとのレンダー（`base_layer_*.png`）と層ファイル（`layer_*.json`）を出力します。各レンダーに同じように描き込み、組で渡します：`--layer-reference layer.png analysis/layer_front_lining.json`。
+- 焼き込む前に画像を確認できます：`python -m hair_material.check_reference hair.glb hairstyle.png`（`--view X Y Z` または `--layer LAYER_JSON`）。シルエットの IoU を表示し、0.90 未満なら失敗します。
+
+## エージェントに任せる
+
+[AGENTS.md](AGENTS.md) はコーディングエージェント（Claude Code、Codex など）向けの作業手順です。メッシュと「アッシュブロンドのボブ、ホットピンクのインナーカラー、赤いリボン」のような短いデザインを渡すと、エージェントがメッシュを解析し、どれがアクセサリーか、どの隠れた層に専用の画像が要るかを判断し、画像生成モデルで描いて確認し、質問なしで焼き込みと装飾まで行います。
 
 ## オプション
 
@@ -53,6 +59,7 @@ python -m hair_material.bake_hair "hair.glb" "hairstyle.png" --output "baked" --
 | `--density` | `1.0` | 毛流れの密度。 |
 | `--grain-card` | | 生成カードの代わりに自作の毛流れカードを使用。 |
 | `--reference-detail` | `auto` | `off` で画像から読んだストロークを使わず、カードの毛流れのみ使用。 |
+| `--layer-reference IMAGE LAYER_JSON` | | `analyze_hair` の隠れた層に描いた画像。複数指定可。`--strand-finish clean` が必要。 |
 | `--root X Y Z` | 自動推定 | 頭頂部の位置（glTF 座標）。 |
 | `--authoring` | オフ | 確認用 GLB も出力。 |
 

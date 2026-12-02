@@ -41,6 +41,12 @@ The result is `baked/hair.glb`. Attach it to your character's head bone. The out
 - Show the whole hairstyle: crown, bangs, sides and ends. No face. Transparent or single flat-colour background.
 - The default view is from glTF +Z. For another orthographic view use `--reference-view X Y Z`. Trim margins with `--crop LEFT TOP RIGHT BOTTOM`.
 - If the back looks different (a streak on the back, for example), add a back image made from the same mesh: `--extra-reference back.png 0 0 -1`. Repeat the option for more views; each surface takes its colour from the view that faces it.
+- If hidden surfaces have a colour of their own (an inner colour, a coloured lining), analyse the mesh first: `python -m hair_material.analyze_hair hair.glb --output analysis`. It renders each hidden layer (`base_layer_*.png`) with its layer file (`layer_*.json`). Paint over each render the same way and pass the pair: `--layer-reference layer.png analysis/layer_front_lining.json`.
+- Check an image before baking: `python -m hair_material.check_reference hair.glb hairstyle.png` (add `--view X Y Z` or `--layer LAYER_JSON`). It prints the silhouette IoU and fails below 0.90.
+
+## Let an agent do it
+
+[AGENTS.md](AGENTS.md) is a workflow for coding agents (Claude Code, Codex and others). Give the agent the mesh and a short design such as "ash blonde bob with a hot pink inner colour and a red bow". It analyses the mesh, decides which parts are accessories and which hidden layers need their own image, paints and checks the images with an image model, then bakes and decorates without further questions.
 
 ## Options
 
@@ -53,6 +59,7 @@ The result is `baked/hair.glb`. Attach it to your character's head bone. The out
 | `--density` | `1.0` | Strand frequency across the hair. |
 | `--grain-card` | | Your own strand card instead of the generated one. |
 | `--reference-detail` | `auto` | `off` uses card strands only, without strokes read from the image. |
+| `--layer-reference IMAGE LAYER_JSON` | | A painted hidden layer from `analyze_hair`. Repeatable. Needs `--strand-finish clean`. |
 | `--root X Y Z` | estimated | Crown position in glTF coordinates. |
 | `--authoring` | off | Also export review GLBs. |
 

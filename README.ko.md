@@ -41,6 +41,12 @@ python -m hair_material.bake_hair "hair.glb" "hairstyle.png" --output "baked" --
 - 정수리·앞머리·옆머리·끝까지 머리 전체가 보여야 합니다. 얼굴은 넣지 않습니다. 배경은 투명 또는 단색.
 - 기본 시점은 glTF +Z 방향입니다. 다른 방향의 정투영 그림은 `--reference-view X Y Z`, 여백 자르기는 `--crop LEFT TOP RIGHT BOTTOM`을 씁니다.
 - 뒷모습이 다른 머리(뒤쪽 브릿지 등)는 같은 메시로 만든 뒤 그림을 더합니다: `--extra-reference back.png 0 0 -1`. 여러 번 줄 수 있고, 각 면은 자기를 향한 그림의 색을 씁니다.
+- 안 보이는 면에 따로 색이 있으면(속 염색, 색 있는 안쪽) 먼저 메시를 분석합니다: `python -m hair_material.analyze_hair hair.glb --output analysis`. 가려진 층마다 렌더(`base_layer_*.png`)와 층 파일(`layer_*.json`)을 만듭니다. 각 렌더에 같은 방법으로 칠하고 짝으로 넘깁니다: `--layer-reference layer.png analysis/layer_front_lining.json`.
+- 굽기 전에 그림을 확인할 수 있습니다: `python -m hair_material.check_reference hair.glb hairstyle.png`(`--view X Y Z` 또는 `--layer LAYER_JSON`). 실루엣 IoU를 출력하고 0.90 미만이면 실패합니다.
+
+## 에이전트에게 맡기기
+
+[AGENTS.md](AGENTS.md)는 코딩 에이전트(Claude Code, Codex 등)용 작업 절차입니다. 메시와 "애시 블론드 단발, 핫핑크 속 염색, 빨간 리본" 같은 짧은 디자인을 주면, 에이전트가 메시를 분석해 어느 부분이 장식이고 어느 가려진 층에 따로 그림이 필요한지 스스로 정하고, 이미지 모델로 그려 확인한 뒤 더 묻지 않고 굽기와 장식까지 마칩니다.
 
 ## 옵션
 
@@ -53,6 +59,7 @@ python -m hair_material.bake_hair "hair.glb" "hairstyle.png" --output "baked" --
 | `--density` | `1.0` | 결 밀도. |
 | `--grain-card` | | 생성 카드 대신 직접 만든 결 카드 사용. |
 | `--reference-detail` | `auto` | `off`면 그림에서 읽은 획 없이 카드 결만 사용. |
+| `--layer-reference IMAGE LAYER_JSON` | | `analyze_hair`의 가려진 층에 칠한 그림. 여러 번 가능. `--strand-finish clean` 필요. |
 | `--root X Y Z` | 자동 추정 | 정수리 위치(glTF 좌표). |
 | `--authoring` | 끔 | 검수용 GLB도 출력. |
 

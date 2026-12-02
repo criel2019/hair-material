@@ -19,7 +19,7 @@ from .glb import Builder, decode, load_surface, read
 from .lock_uv import LockLayout, surface_metrics
 from .overlays import thin_overlays
 from .part_layout import fit_parts
-from .reference import HairstyleReference
+from .reference import HairstyleReference, layer_projection
 
 
 def unwrap(positions, faces, size):
@@ -197,6 +197,43 @@ def verify_runtime(path, positions, normals, faces, source):
         raise RuntimeError(f"Invalid strand tangent in {source}.")
 
 
+def load_layer(path, layer_file, xyz, faces, generated_strands):
+    """A reference painted for one hidden layer: faces under other hair, seen without it."""
+    spec = json.loads(Path(layer_file).read_text(encoding="utf-8"))
+    concept = HairstyleReference.load(path, None)
+    concept.color = clean_strands.pigment_field(concept)
+    try:
+        projection, chosen = layer_projection(concept, xyz, faces, spec)
+    except ValueError as exc:
+        raise ValueError(f"{layer_file}: {exc}") from None
+    if projection.iou < .65:
+        print(f"Warning: {Path(path).name} matches its layer silhouette poorly (IoU {projection.iou:.2f} < 0.65); "
+              "its colors are not applied. Paint it over the layer's base render.", file=sys.stderr)
+    weight = clean_strands.overlap_pigment_weight(projection, concept) if generated_strands else None
+    return {"path": Path(path), "file": Path(layer_file), "faces": chosen, "view": tuple(spec["view"]),
+            "concept": concept, "projection": projection, "weight": weight}
+
+
+def apply_layers(layers, projected, owner, positions, normals):
+    """Layer pigment replaces the outer views' pigment on its faces wherever the layer image is confident."""
+    color, strength = projected[0].copy(), projected[1].copy()
+    for index, layer in enumerate(layers):
+        selected = owner == index
+        if not selected.any():
+            continue
+        at, at_normals = positions[selected], normals[selected]
+        layer_color, layer_strength = clean_strands.apply_fill(
+            clean_strands.sample_pigment(layer["projection"], layer["concept"], at, at_normals, layer["weight"]),
+            clean_strands.through_pigment([(layer["projection"], layer["concept"])], at, at_normals))
+        outer_color, outer_strength = color[selected], strength[selected]
+        under = outer_strength * (1 - layer_strength)
+        total = layer_strength + under
+        color[selected] = ((layer_color * layer_strength[:, None] + outer_color * under[:, None])
+                           / np.maximum(total, 1e-6)[:, None])
+        strength[selected] = total
+    return color.astype(np.float32), strength.astype(np.float32)
+
+
 def finish(controls):
     started = time.perf_counter()
     strand_finish = getattr(controls, "strand_finish", "legacy")
@@ -251,6 +288,8 @@ def finish(controls):
                       f"{tuple(round(float(x), 3) for x in view)} (IoU {view_projection.iou:.2f} < 0.65); "
                       "its colors are not applied. Make the reference from this mesh at that view.",
                       file=sys.stderr)
+    layers = [load_layer(path, layer_file, xyz, faces, generated_strands)
+              for path, layer_file in getattr(controls, "layer_references", [])]
 
     def pigment(at, at_normals):
         return clean_strands.combine_views([
@@ -315,6 +354,13 @@ def finish(controls):
                                               local_faces.reshape(-1, 3), patch_source[vertices])
         mask = np.broadcast_to(crown.face_mask[:, None, None], (len(faces), 3, 1))
         corners = np.concatenate([corners, mask], axis=2)
+    layer_channel = None
+    if layers:
+        layer_channel = corners.shape[2]
+        owner = np.zeros(len(faces), np.float32)
+        for index, layer in enumerate(layers):
+            owner[layer["faces"]] = index + 1
+        corners = np.concatenate([corners, np.broadcast_to(owner[:, None, None], (len(faces), 3, 1))], axis=2)
     if transfer_detail:
         corners = np.concatenate([corners, patch_field[mapping][wrapped]], axis=2)
     if generated_strands:
@@ -330,6 +376,9 @@ def finish(controls):
         positions, normals_at_texels = points[valid, 3:6], points[valid, 6:9]
         if clean:
             projected = filled_pigment(positions, normals_at_texels)
+            if layers:
+                owner = np.rint(points[valid, layer_channel]).astype(np.int64) - 1
+                projected = apply_layers(layers, projected, owner, positions, normals_at_texels)
         elif transfer_detail:
             projected, reference_detail = projection.sample_registered(
                 concept, positions, normals_at_texels, points[valid, -3:])
@@ -388,6 +437,9 @@ def finish(controls):
             "reference_views": [{"reference": str(Path(path).resolve()), "view": [float(x) for x in view],
                                  "silhouette_iou": round(view_projection.iou, 4)}
                                 for _, view_projection, _, path, view in views],
+            "layer_references": [{"reference": str(layer["path"].resolve()), "layer": str(layer["file"].resolve()),
+                                  "view": [float(x) for x in layer["view"]], "triangles": int(len(layer["faces"])),
+                                  "silhouette_iou": round(layer["projection"].iou, 4)} for layer in layers],
             "unseen_vertices": unseen_vertices,
             "reference_color_texels": int((projected[1] > .15).sum()) if projected is not None else 0,
             "reference_detail": ("off" if clean else controls.reference_detail) if concept is not None else None,
@@ -444,6 +496,11 @@ def main():
                         metavar=("IMAGE", "X", "Y", "Z"),
                         help="Clean finish: another view of the same hairstyle (e.g. back), made from this mesh "
                              "at view X Y Z. Repeatable. Surfaces no view shows continue the nearest seen color.")
+    parser.add_argument("--layer-reference", action="append", nargs=2, default=[], dest="layer_references",
+                        type=Path, metavar=("IMAGE", "LAYER_JSON"),
+                        help="Clean finish: an image painted over a hidden layer's base render from analyze_hair, "
+                             "with that layer's JSON. Its colors replace the outer views' on the layer's faces. "
+                             "Repeatable.")
     parser.add_argument("--reference-flow", type=float, default=.68,
                         help="Maximum weight of reference strand direction on broad surfaces, 0–1.")
     parser.add_argument("--reference-detail", choices=("auto", "off"), default="auto",
@@ -483,6 +540,8 @@ def main():
         parser.error("--extra-reference takes IMAGE X Y Z.")
     if settings.extra_references and (settings.strand_finish != "clean" or settings.reference_kind != "hairstyle"):
         parser.error("--extra-reference requires --strand-finish clean with a hairstyle reference.")
+    if settings.layer_references and (settings.strand_finish != "clean" or settings.reference_kind != "hairstyle"):
+        parser.error("--layer-reference requires --strand-finish clean with a hairstyle reference.")
     if settings.lock_layout is None and settings.lock_detail != "authored":
         parser.error("--lock-detail requires --lock-layout.")
     try:
